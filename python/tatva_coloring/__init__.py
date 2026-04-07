@@ -6,3 +6,5 @@ Provides lightweight typing hints and user-facing docs when importing
 
 from ._base import distance2_color_and_seeds as distance2_color_and_seeds
 from ._base import distance2_colors as distance2_colors
+from ._base import trace_jaxpr_to_csr as trace_jaxpr_to_csr
+
