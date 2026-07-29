@@ -4,7 +4,7 @@ mod tracer;
 use numpy::{PyArray1, PyReadonlyArray1};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::PyModule;
+use pyo3::types::{PyDict, PyModule};
 
 use crate::tracer::accumulator::CouplingAccumulator;
 use crate::tracer::env::Environment;
@@ -33,28 +33,17 @@ fn distance2_colors(
     coloring::distance2_colors_py_impl(py, row_ptr, col_idx, n_dofs)
 }
 
+/// Helper function to test parsing JAXPR JSON strings.
 #[pyfunction]
 pub fn parse_and_print_jaxpr(json_str: &str) -> PyResult<()> {
-    // 1. Deserialize the JSON string into our Rust Jaxpr struct
-    let jaxpr: Jaxpr = serde_json::from_str(json_str).map_err(|err| {
-        PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
-            "Failed to parse JAXPR JSON: {err}"
-        ))
-    })?;
+    let jaxpr: Jaxpr = serde_json::from_str(json_str)
+        .map_err(|err| PyValueError::new_err(format!("Failed to parse JAXPR JSON: {err}")))?;
 
-    println!("=== Parsed Rust Jaxpr Summary ===");
-    println!("Total Variables : {}", jaxpr.num_total_vars);
-    println!("Inputs          : {:?}", jaxpr.invars);
-    println!("Variable Shapes : {:?}", jaxpr.var_shapes);
-    println!("Constants       : {:?}", jaxpr.constvars);
-    println!("Outputs         : {:?}", jaxpr.outvars);
-    println!("Number of Eqns  : {}", jaxpr.eqns.len());
-
-    // Print just the first 3 equations as a sample
-    for (i, eqn) in jaxpr.eqns.iter().take(3).enumerate() {
-        println!("  Eqn {i}: {} -> out {:?}", eqn.primitive, eqn.outvars);
-    }
-
+    println!(
+        "Parsed JAXPR with {} variables and {} equations.",
+        jaxpr.num_total_vars,
+        jaxpr.eqns.len()
+    );
     Ok(())
 }
 
@@ -68,12 +57,13 @@ pub fn parse_and_print_jaxpr(json_str: &str) -> PyResult<()> {
 /// Returns:
 /// - `(rows, cols)` tuple of `u32` vectors containing the non-zero Hessian pair coordinates.
 #[pyfunction]
-#[pyo3(signature = (json_str, full_symmetric=true, first_n=None))]
+#[pyo3(signature = (json_str, full_symmetric=true, first_n=Vec::new(), debug=false))]
 pub fn trace_hessian_sparsity(
     py: Python<'_>,
     json_str: &str,
     full_symmetric: bool,
-    first_n: Option<usize>,
+    first_n: Vec<usize>,
+    debug: bool,
 ) -> PyResult<(Py<PyArray1<u32>>, Py<PyArray1<u32>>)> {
     // 1. Deserialize the JSON string into the Rust Jaxpr AST
     let jaxpr: Jaxpr = serde_json::from_str(json_str)
@@ -89,7 +79,8 @@ pub fn trace_hessian_sparsity(
     let mut acc = CouplingAccumulator::new();
 
     // 5. Execute the JAXPR graph top-to-bottom
-    execute_jaxpr(&jaxpr, &mut env, &mut acc, first_n);
+    let mut first_n = first_n; // Make mutable for consumption in execute_jaxpr
+    execute_jaxpr(&jaxpr, &mut env, &mut acc, &mut first_n, debug, &[]);
 
     // 6. Deduplicate accumulated non-zero pairs and export coordinate vectors
     let (rows, cols) = acc.finalize(full_symmetric);
@@ -100,6 +91,64 @@ pub fn trace_hessian_sparsity(
     Ok((rows_arr, cols_arr))
 }
 
+/// Debug function: Executes JAXPR up to `first_n` limit and exposes internal environment state and accumulator.
+#[pyfunction]
+#[pyo3(signature = (json_str, first_n=Vec::new(), full_symmetric=false))]
+pub fn debug_trace_hessian_sparsity<'py>(
+    py: Python<'py>,
+    json_str: &str,
+    first_n: Vec<usize>,
+    full_symmetric: bool,
+) -> PyResult<Bound<'py, PyDict>> {
+    let jaxpr: Jaxpr = serde_json::from_str(json_str)
+        .map_err(|err| PyValueError::new_err(format!("Failed to parse JAXPR JSON: {err}")))?;
+
+    let mut env = Environment::from_jaxpr(&jaxpr);
+    env.init_inputs(&jaxpr);
+
+    let mut acc = CouplingAccumulator::new();
+    let mut first_n = first_n;
+
+    execute_jaxpr(&jaxpr, &mut env, &mut acc, &mut first_n, false, &[]);
+
+    let out_dict = PyDict::new(py);
+
+    // 1. Export variables in Environment
+    let vars_dict = PyDict::new(py);
+    for var_id in 0..env.nodes.len() {
+        if let Some(tensor) = &env.nodes[var_id] {
+            let var_info = PyDict::new(py);
+            var_info.set_item("shape", &tensor.shape)?;
+            var_info.set_item("ndim", tensor.ndim())?;
+            var_info.set_item("len", tensor.len())?;
+
+            let elements_d1: Vec<Vec<u32>> = tensor
+                .elements
+                .iter()
+                .map(|node| node.d1.to_vec())
+                .collect();
+            var_info.set_item("d1", elements_d1)?;
+
+            vars_dict.set_item(var_id, var_info)?;
+        }
+    }
+    out_dict.set_item("vars", vars_dict)?;
+
+    // 2. Export accumulator state
+    let acc_info = PyDict::new(py);
+    acc_info.set_item("raw_pairs_count", acc.len())?;
+
+    let (rows, cols) = acc.finalize(full_symmetric);
+    let rows_arr = PyArray1::from_vec(py, rows);
+    let cols_arr = PyArray1::from_vec(py, cols);
+    acc_info.set_item("rows", rows_arr)?;
+    acc_info.set_item("cols", cols_arr)?;
+
+    out_dict.set_item("accumulator", acc_info)?;
+
+    Ok(out_dict)
+}
+
 /// Python module definition.
 #[pymodule]
 fn _tatva_coloring(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -107,5 +156,6 @@ fn _tatva_coloring(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(distance2_colors, m)?)?;
     m.add_function(wrap_pyfunction!(parse_and_print_jaxpr, m)?)?;
     m.add_function(wrap_pyfunction!(trace_hessian_sparsity, m)?)?;
+    m.add_function(wrap_pyfunction!(debug_trace_hessian_sparsity, m)?)?;
     Ok(())
 }

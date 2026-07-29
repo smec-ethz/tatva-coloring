@@ -13,7 +13,10 @@ pub fn eval_scan(
     in_tensors: &[TensorNode],
     params: &Value,
     acc: &mut CouplingAccumulator,
-) -> OutTensors {
+    first_n: &mut Vec<usize>,
+    debug: bool,
+    path: &[usize],
+) -> (OutTensors, bool) {
     // 1. Extract scan parameters
     let num_consts = params["num_consts"].as_u64().unwrap_or(0) as usize;
     let num_carry = params["num_carry"].as_u64().unwrap_or(0) as usize;
@@ -64,7 +67,10 @@ pub fn eval_scan(
         }
 
         // Execute step k of sub-JAXPR
-        execute_jaxpr(&sub_jaxpr, &mut sub_env, acc, None);
+        let stop = execute_jaxpr(&sub_jaxpr, &mut sub_env, acc, first_n, debug, path);
+        if stop {
+            return (SmallVec::new(), true);
+        }
 
         // Retrieve sub-JAXPR outputs (outvars)
         let mut outvar_idx = 0;
@@ -105,7 +111,7 @@ pub fn eval_scan(
         out_tensors.push(stack_lead_dim(&ys_ordered, length));
     }
 
-    out_tensors
+    (out_tensors, false)
 }
 
 /// Evaluates single-pass higher-order subgraphs (e.g. `pjit`, `jit`, `remat2`, `map`).
@@ -113,12 +119,15 @@ pub fn eval_subgraph(
     in_tensors: &[TensorNode],
     params: &Value,
     acc: &mut CouplingAccumulator,
-) -> OutTensors {
+    first_n: &mut Vec<usize>,
+    debug: bool,
+    path: &[usize],
+) -> (OutTensors, bool) {
     let sub_jaxpr = match extract_sub_jaxpr(params) {
         Ok(j) => j,
         Err(e) => {
             eprintln!("Warning: Failed to parse subgraph: {e}");
-            return fallback_pass_through(in_tensors, acc);
+            return (fallback_pass_through(in_tensors, acc), false);
         }
     };
 
@@ -128,13 +137,6 @@ pub fn eval_subgraph(
     let num_invars = sub_jaxpr.invars.len();
     let total_expected = num_consts + num_invars;
     let num_inputs = in_tensors.len();
-    // println!(
-    //     "Evaluating subgraph: constvars={}, invars={}, outvars={}, inputs={}",
-    //     num_consts,
-    //     num_invars,
-    //     sub_jaxpr.outvars.len(),
-    //     num_inputs
-    // );
 
     let bind_var = |sub_env: &mut Environment, var_id: usize, tensor: TensorNode| {
         let expected_shape = sub_jaxpr.var_shapes.get(&var_id);
@@ -199,7 +201,10 @@ pub fn eval_subgraph(
     }
 
     // Execute sub-JAXPR graph
-    execute_jaxpr(&sub_jaxpr, &mut sub_env, acc, None);
+    let stop = execute_jaxpr(&sub_jaxpr, &mut sub_env, acc, first_n, debug, path);
+    if stop {
+        return (SmallVec::new(), true);
+    }
 
     // Retrieve sub-JAXPR outputs (outvars)
     let mut out_tensors: OutTensors = SmallVec::with_capacity(sub_jaxpr.outvars.len());
@@ -207,7 +212,7 @@ pub fn eval_subgraph(
         out_tensors.push(sub_env.fetch_input(out_var_id));
     }
 
-    out_tensors
+    (out_tensors, false)
 }
 
 /// Fallback evaluation when a subgraph cannot be parsed.
@@ -392,7 +397,8 @@ mod tests {
         );
 
         let mut acc = CouplingAccumulator::new();
-        let outputs = eval_subgraph(&[in0, in1], &params, &mut acc);
+        let (outputs, _stop) =
+            eval_subgraph(&[in0, in1], &params, &mut acc, &mut Vec::new(), false, &[]);
 
         assert_eq!(outputs.len(), 1);
         assert_eq!(outputs[0].shape, vec![2]);
@@ -437,7 +443,14 @@ mod tests {
         let invar_tensor = TensorNode::new(vec![DependencyNode::singleton(0); 12], vec![3, 4]);
 
         let mut acc = CouplingAccumulator::new();
-        let outputs = eval_subgraph(&[const_tensor, invar_tensor], &params, &mut acc);
+        let (outputs, _stop) = eval_subgraph(
+            &[const_tensor, invar_tensor],
+            &params,
+            &mut acc,
+            &mut Vec::new(),
+            false,
+            &[],
+        );
 
         assert_eq!(outputs.len(), 1);
         assert_eq!(outputs[0].shape, vec![3, 4]);

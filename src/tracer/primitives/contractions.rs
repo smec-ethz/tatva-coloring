@@ -103,6 +103,73 @@ pub fn eval_reduce(a: &TensorNode, params: &Value) -> TensorNode {
 
 pub use eval_reduce as eval_reduce_sum;
 
+/// Parses JAX `dimension_numbers` parameter supporting all JSON object and array variants.
+pub fn parse_dimension_numbers(
+    dim_nums: &Value,
+) -> (Vec<usize>, Vec<usize>, Vec<usize>, Vec<usize>) {
+    if dim_nums.is_null() {
+        return (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    }
+
+    if dim_nums.is_object() {
+        let lhs_contract = if let Some(v) = dim_nums.get("lhs_contracting_dimensions") {
+            parse_usize_array(v)
+        } else if let Some(v) = dim_nums.get("contracting").and_then(|c| c.get(0)) {
+            parse_usize_array(v)
+        } else {
+            Vec::new()
+        };
+
+        let rhs_contract = if let Some(v) = dim_nums.get("rhs_contracting_dimensions") {
+            parse_usize_array(v)
+        } else if let Some(v) = dim_nums.get("contracting").and_then(|c| c.get(1)) {
+            parse_usize_array(v)
+        } else {
+            Vec::new()
+        };
+
+        let lhs_batch = if let Some(v) = dim_nums.get("lhs_batch_dimensions") {
+            parse_usize_array(v)
+        } else if let Some(v) = dim_nums.get("batch").and_then(|b| b.get(0)) {
+            parse_usize_array(v)
+        } else {
+            Vec::new()
+        };
+
+        let rhs_batch = if let Some(v) = dim_nums.get("rhs_batch_dimensions") {
+            parse_usize_array(v)
+        } else if let Some(v) = dim_nums.get("batch").and_then(|b| b.get(1)) {
+            parse_usize_array(v)
+        } else {
+            Vec::new()
+        };
+
+        return (lhs_contract, rhs_contract, lhs_batch, rhs_batch);
+    }
+
+    if let Some(arr) = dim_nums.as_array()
+        && !arr.is_empty()
+    {
+        let contracting = &arr[0];
+        let batch = if arr.len() > 1 { &arr[1] } else { &Value::Null };
+
+        let lhs_contract = contracting
+            .get(0)
+            .map(parse_usize_array)
+            .unwrap_or_default();
+        let rhs_contract = contracting
+            .get(1)
+            .map(parse_usize_array)
+            .unwrap_or_default();
+        let lhs_batch = batch.get(0).map(parse_usize_array).unwrap_or_default();
+        let rhs_batch = batch.get(1).map(parse_usize_array).unwrap_or_default();
+
+        return (lhs_contract, rhs_contract, lhs_batch, rhs_batch);
+    }
+
+    (Vec::new(), Vec::new(), Vec::new(), Vec::new())
+}
+
 /// Evaluates dot_general (matrix multiplication / tensor contractions).
 pub fn eval_dot_general(
     lhs: &TensorNode,
@@ -110,11 +177,8 @@ pub fn eval_dot_general(
     params: &Value,
     acc: &mut CouplingAccumulator,
 ) -> TensorNode {
-    let dim_nums = &params["dimension_numbers"];
-    let lhs_contract = parse_usize_array(&dim_nums[0][0]);
-    let rhs_contract = parse_usize_array(&dim_nums[0][1]);
-    let lhs_batch = parse_usize_array(&dim_nums[1][0]);
-    let rhs_batch = parse_usize_array(&dim_nums[1][1]);
+    let (lhs_contract, rhs_contract, lhs_batch, rhs_batch) =
+        parse_dimension_numbers(&params["dimension_numbers"]);
 
     let lhs_free: Vec<usize> = (0..lhs.ndim())
         .filter(|d| !lhs_contract.contains(d) && !lhs_batch.contains(d))
@@ -150,6 +214,56 @@ pub fn eval_dot_general(
     let rhs_strides = compute_strides(&rhs.shape);
     let out_strides = compute_strides(&out_shape);
     let contract_strides = compute_strides(&contract_shape);
+
+    let is_batched = !lhs_batch.is_empty()
+        && !rhs_batch.is_empty()
+        && lhs_batch[0] == 0
+        && rhs_batch[0] == 0
+        && lhs.ndim() > 1
+        && rhs.ndim() > 1;
+
+    if is_batched {
+        let b_size = lhs.shape[0];
+        let s_a = lhs.len() / b_size;
+        let s_b = rhs.len() / b_size;
+
+        let mut a_active: Vec<D1Set> = vec![D1Set::new(); b_size];
+        for b in 0..b_size {
+            for elem_idx in (b * s_a)..((b + 1) * s_a) {
+                if !lhs.elements[elem_idx].d1.is_empty() {
+                    a_active[b] = union_u32(&a_active[b], &lhs.elements[elem_idx].d1);
+                }
+            }
+        }
+
+        let mut b_active: Vec<D1Set> = vec![D1Set::new(); b_size];
+        for b in 0..b_size {
+            for elem_idx in (b * s_b)..((b + 1) * s_b) {
+                if !rhs.elements[elem_idx].d1.is_empty() {
+                    b_active[b] = union_u32(&b_active[b], &rhs.elements[elem_idx].d1);
+                }
+            }
+        }
+
+        for b in 0..b_size {
+            if !a_active[b].is_empty() && !b_active[b].is_empty() {
+                acc.record_cross_interactions(&a_active[b], &b_active[b]);
+            }
+        }
+
+        let s_out = total_out_len / b_size;
+        let mut out_elements = Vec::with_capacity(total_out_len);
+        for b in 0..b_size {
+            let c_active_b = union_u32(&a_active[b], &b_active[b]);
+            for _ in 0..s_out {
+                out_elements.push(DependencyNode {
+                    d1: c_active_b.clone(),
+                });
+            }
+        }
+
+        return TensorNode::new(out_elements, out_shape);
+    }
 
     let mut out_elements = vec![DependencyNode::default(); total_out_len];
 
@@ -268,5 +382,19 @@ mod tests {
         // Verify dense self-coupling recorded (pair 0-1)
         let (rows, _cols) = acc.finalize(false);
         assert!(!rows.is_empty());
+    }
+
+    #[test]
+    fn test_parse_dimension_numbers_nested_array() {
+        let json_params = serde_json::json!({
+            "dimension_numbers": [[[3], [2]], [[0, 1], [0, 1]]]
+        });
+        let (lhs_contract, rhs_contract, lhs_batch, rhs_batch) =
+            parse_dimension_numbers(&json_params["dimension_numbers"]);
+
+        assert_eq!(lhs_contract, vec![3]);
+        assert_eq!(rhs_contract, vec![2]);
+        assert_eq!(lhs_batch, vec![0, 1]);
+        assert_eq!(rhs_batch, vec![0, 1]);
     }
 }

@@ -27,17 +27,40 @@ pub fn execute_jaxpr(
     jaxpr: &Jaxpr,
     env: &mut Environment,
     acc: &mut CouplingAccumulator,
-    first_n: Option<usize>,
-) {
-    for (_i, eqn) in jaxpr
-        .eqns
-        .iter()
-        .enumerate()
-        .take_while(|(i, _)| first_n.is_none_or(|n| i < &n))
-    {
-        // println!("Executing equation: {:?}", i);
-        eval_equation(eqn, env, acc, &jaxpr.var_shapes);
+    first_n: &mut Vec<usize>,
+    debug: bool,
+    path: &[usize],
+) -> bool {
+    let limit = if first_n.is_empty() {
+        None
+    } else {
+        Some(first_n.remove(0))
+    };
+
+    for (_i, eqn) in jaxpr.eqns.iter().enumerate() {
+        let is_last = limit.is_some_and(|n| _i == n);
+        let mut current_path = path.to_vec();
+        current_path.push(_i);
+
+        let mut empty_vec: Vec<usize> = Vec::new();
+        let stop = eval_equation(
+            eqn,
+            env,
+            acc,
+            &jaxpr.var_shapes,
+            if is_last { first_n } else { &mut empty_vec },
+            debug,
+            &current_path,
+        );
+
+        if stop {
+            return true;
+        }
+        if is_last {
+            return true;
+        }
     }
+    false
 }
 
 /// Evaluates a single JAXPR equation by dispatching to specialized primitive modules.
@@ -46,7 +69,10 @@ fn eval_equation(
     env: &mut Environment,
     acc: &mut CouplingAccumulator,
     var_shapes: &VarShapes,
-) {
+    first_n: &mut Vec<usize>,
+    debug: bool,
+    path: &[usize],
+) -> bool {
     // 1. Resolve input atoms into owned TensorNodes
     let in_tensors: Vec<TensorNode> = eqn
         .invars
@@ -174,9 +200,21 @@ fn eval_equation(
         )],
 
         // --- HIGHER-ORDER SUB-GRAPHS ---
-        "scan" => eval_scan(&in_tensors, &eqn.params, acc),
+        "scan" => {
+            let (ovar, stop) = eval_scan(&in_tensors, &eqn.params, acc, first_n, debug, path);
+            if stop {
+                return true;
+            }
+            ovar
+        }
         "pjit" | "jit" | "remat2" | "map" | "cond" | "switch" | "while" | "custom_vjp_call"
-        | "custom_jvp_call" => eval_subgraph(&in_tensors, &eqn.params, acc),
+        | "custom_jvp_call" => {
+            let (ovar, stop) = eval_subgraph(&in_tensors, &eqn.params, acc, first_n, debug, path);
+            if stop {
+                return true;
+            }
+            ovar
+        }
 
         // --- FALLBACK FOR UNKNOWN PRIMITIVES ---
         _ => {
@@ -212,4 +250,5 @@ fn eval_equation(
     for (&var_id, out_tensor) in eqn.outvars.iter().zip(out_tensors) {
         env.insert(var_id, out_tensor);
     }
+    false
 }

@@ -140,4 +140,14 @@ impl Environment {
     pub fn ref_count(&self, var_id: VarId) -> usize {
         self.ref_counts[var_id]
     }
+
+    pub(crate) fn resolve_atom_cloned(&self, atom: &Atom) -> TensorNode {
+        match atom {
+            Atom::Var(var_id) => self.nodes[*var_id]
+                .as_ref()
+                .unwrap_or_else(|| panic!("VarId {} was missing during lookup", var_id))
+                .clone(),
+            Atom::Literal(_) => TensorNode::scalar_empty(),
+        }
+    }
 }
