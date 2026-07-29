@@ -197,8 +197,19 @@ fn eval_equation(
             )]
         }
         "scatter" | "scatter-add" | "scatter-sub" | "scatter-mul" | "scatter-min"
-        | "scatter-max" => smallvec![eval_scatter(eqn.primitive.as_str(), &in_tensors, acc)],
-        "dynamic_update_slice" => smallvec![eval_dynamic_update_slice(&in_tensors, acc)],
+        | "scatter-max" => {
+            let indices_val = in_vals.get(1).and_then(|v| v.as_ref());
+            smallvec![eval_scatter(
+                eqn.primitive.as_str(),
+                &in_tensors,
+                indices_val,
+                acc
+            )]
+        }
+        "dynamic_update_slice" => {
+            let indices_val = in_vals.get(2).and_then(|v| v.as_ref());
+            smallvec![eval_dynamic_update_slice(&in_tensors, indices_val, acc)]
+        }
         "concatenate" => smallvec![eval_concatenate(&in_tensors, &eqn.params)],
         "stack" => smallvec![eval_stack(&in_tensors, &eqn.params)],
         "rev" => smallvec![eval_rev(&in_tensors[0], &eqn.params)],

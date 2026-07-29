@@ -84,6 +84,7 @@ pub fn eval_iota(params: &Value) -> TensorNode {
 pub fn eval_scatter(
     primitive: &str,
     in_tensors: &[TensorNode],
+    indices_val: Option<&ArrayD<f64>>,
     acc: &mut CouplingAccumulator,
 ) -> TensorNode {
     if in_tensors.is_empty() {
@@ -96,6 +97,8 @@ pub fn eval_scatter(
     let updates = &in_tensors[2];
     let is_nonlinear = primitive == "scatter-mul";
 
+    let mut out = operand.clone();
+
     // Union of all update element dependencies (global u_vals)
     let mut u_vals_d1 = D1Set::new();
     for node in &updates.elements {
@@ -104,40 +107,74 @@ pub fn eval_scatter(
         }
     }
 
-    let mut out = operand.clone();
+    if let Some(idx_arr) = indices_val {
+        if let Some(idx_slice) = idx_arr.as_slice() {
+            let n_tgt = out.elements.len();
+            let n_updates = updates.elements.len();
 
-    if updates.len() == operand.len() {
-        // Precise element-wise 1-to-1 scatter routing
-        for (i, elem) in out.elements.iter_mut().enumerate() {
-            let update_d1 = &updates.elements[i].d1;
-            if !update_d1.is_empty() {
-                if is_nonlinear && !elem.d1.is_empty() {
-                    acc.record_cross_interactions(&elem.d1, update_d1);
-                }
-                elem.d1 = union_u32(&elem.d1, update_d1);
-            }
-        }
-    } else {
-        // Broadcast scatter routing
-        for (i, elem) in out.elements.iter_mut().enumerate() {
-            if i < updates.len() {
-                let update_d1 = &updates.elements[i].d1;
-                if !update_d1.is_empty() {
-                    if is_nonlinear && !elem.d1.is_empty() {
-                        acc.record_cross_interactions(&elem.d1, update_d1);
+            if idx_slice.len() == n_updates {
+                // Vectorized precise element-wise scatter routing!
+                for (i, &raw_idx) in idx_slice.iter().enumerate() {
+                    let tgt_idx = raw_idx as usize;
+                    if tgt_idx < n_tgt {
+                        let update_d1 = &updates.elements[i].d1;
+                        if !update_d1.is_empty() {
+                            if is_nonlinear && !out.elements[tgt_idx].d1.is_empty() {
+                                acc.record_cross_interactions(&out.elements[tgt_idx].d1, update_d1);
+                            }
+                            out.elements[tgt_idx].d1 =
+                                union_u32(&out.elements[tgt_idx].d1, update_d1);
+                        }
                     }
-                    elem.d1 = union_u32(&elem.d1, update_d1);
                 }
-            } else if !u_vals_d1.is_empty() {
-                if is_nonlinear && !elem.d1.is_empty() {
-                    acc.record_cross_interactions(&elem.d1, &u_vals_d1);
+                return out;
+            } else {
+                // Vectorized broadcast scatter routing!
+                if !u_vals_d1.is_empty() {
+                    for &raw_idx in idx_slice {
+                        let tgt_idx = raw_idx as usize;
+                        if tgt_idx < n_tgt {
+                            if is_nonlinear && !out.elements[tgt_idx].d1.is_empty() {
+                                acc.record_cross_interactions(
+                                    &out.elements[tgt_idx].d1,
+                                    &u_vals_d1,
+                                );
+                            }
+                            out.elements[tgt_idx].d1 =
+                                union_u32(&out.elements[tgt_idx].d1, &u_vals_d1);
+                        }
+                    }
                 }
-                elem.d1 = union_u32(&elem.d1, &u_vals_d1);
+                return out;
             }
         }
     }
 
+    // Fallback when indices_val is untracked: broadcast u_vals_d1 to all target elements
+    if !u_vals_d1.is_empty() {
+        for elem in &mut out.elements {
+            if is_nonlinear && !elem.d1.is_empty() {
+                acc.record_cross_interactions(&elem.d1, &u_vals_d1);
+            }
+            elem.d1 = union_u32(&elem.d1, &u_vals_d1);
+        }
+    }
+
     out
+}
+
+/// Evaluates dynamic_slice primitive.
+pub fn eval_dynamic_slice(operand: &TensorNode, params: &Value) -> TensorNode {
+    eval_slice(operand, params)
+}
+
+/// Evaluates dynamic_update_slice primitive.
+pub fn eval_dynamic_update_slice(
+    in_tensors: &[TensorNode],
+    indices_val: Option<&ArrayD<f64>>,
+    acc: &mut CouplingAccumulator,
+) -> TensorNode {
+    eval_scatter("scatter", in_tensors, indices_val, acc)
 }
 
 use ndarray::ArrayD;
@@ -356,19 +393,6 @@ pub fn eval_pad(operand: &TensorNode, padding_value: Option<&TensorNode>) -> Ten
     TensorNode::new(out_elements, operand.shape.clone())
 }
 
-/// Evaluates dynamic_slice primitive.
-pub fn eval_dynamic_slice(operand: &TensorNode, params: &Value) -> TensorNode {
-    eval_slice(operand, params)
-}
-
-/// Evaluates dynamic_update_slice primitive.
-pub fn eval_dynamic_update_slice(
-    in_tensors: &[TensorNode],
-    acc: &mut CouplingAccumulator,
-) -> TensorNode {
-    eval_scatter("scatter", in_tensors, acc)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -440,8 +464,14 @@ mod tests {
         let indices = TensorNode::new(vec![DependencyNode::empty()], vec![1]);
         let updates = TensorNode::new(vec![up_node], vec![1]);
 
+        let idx_val = ndarray::ArrayD::from_shape_vec(ndarray::IxDyn(&[1]), vec![0.0]).unwrap();
         let mut acc = CouplingAccumulator::new();
-        let out = eval_scatter("scatter-mul", &[operand, indices, updates], &mut acc);
+        let out = eval_scatter(
+            "scatter-mul",
+            &[operand, indices, updates],
+            Some(&idx_val),
+            &mut acc,
+        );
 
         assert_eq!(out.elements[0].d1.as_slice(), &[0, 1]);
         let (rows, cols) = acc.finalize(false);
