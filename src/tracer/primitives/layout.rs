@@ -1,0 +1,232 @@
+use serde_json::Value;
+
+use crate::tracer::primitives::parse_usize_array;
+use crate::tracer::sets::{D1Set, DependencyNode, union_u32};
+use crate::tracer::tensor::{TensorNode, compute_strides, flat_to_multi_idx, multi_to_flat_idx};
+
+/// Evaluates reshape primitive.
+pub fn eval_reshape(a: &TensorNode, params: &Value) -> TensorNode {
+    let new_shape = parse_usize_array(&params["new_sizes"]);
+    println!(
+        "Reshape for a node from shape {:?} to {:?}",
+        a.shape, new_shape
+    );
+    println!("params: {:?}", params);
+    a.reshape(new_shape)
+}
+
+/// Evaluates transpose primitive.
+pub fn eval_transpose(a: &TensorNode, params: &Value) -> TensorNode {
+    let perm = parse_usize_array(&params["permutation"]);
+    a.transpose(&perm)
+}
+
+/// Evaluates broadcast_in_dim primitive.
+pub fn eval_broadcast_in_dim(a: &TensorNode, params: &Value) -> TensorNode {
+    let target_shape = parse_usize_array(&params["shape"]);
+    let broadcast_dims = parse_usize_array(&params["broadcast_dimensions"]);
+    a.broadcast_in_dim(&target_shape, &broadcast_dims)
+}
+
+/// Evaluates slice primitive.
+pub fn eval_slice(a: &TensorNode, params: &Value) -> TensorNode {
+    let start = parse_usize_array(&params["start_indices"]);
+    let limit = parse_usize_array(&params["limit_indices"]);
+    let strides = parse_usize_array(&params["strides"]);
+    a.slice(&start, &limit, &strides)
+}
+
+/// Evaluates squeeze primitive.
+pub fn eval_squeeze(a: &TensorNode, params: &Value) -> TensorNode {
+    let dims = parse_usize_array(&params["dimensions"]);
+    let out_shape: Vec<usize> = a
+        .shape
+        .iter()
+        .enumerate()
+        .filter(|(idx, _)| !dims.contains(idx))
+        .map(|(_, &size)| size)
+        .collect();
+    a.reshape(out_shape)
+}
+
+/// Evaluates the JAX `gather` primitive.
+///
+/// Extracts slices from `operand` at offsets specified by `start_indices`.
+/// When numeric index values are untracked (symbolic dependency tracing),
+/// this function conservatively unions candidate operand elements along gathered dimensions.
+///
+/// Handles `dimension_numbers` as either:
+/// - List of lists: `[offset_dims, collapsed_slice_dims, start_index_map, ...]`
+/// - JSON Object: `{"offset_dims": [...], "collapsed_slice_dims": [...], ...}`
+pub fn eval_gather(operand: &TensorNode, start_indices: &TensorNode, params: &Value) -> TensorNode {
+    let slice_sizes = parse_usize_array(&params["slice_sizes"]);
+    let dnums = &params["dimension_numbers"];
+    // extract dimension numbers safely, supporting both array and object formats
+    let (offset_dims, collapsed_slice_dims, start_index_map) = if dnums.is_array() {
+        let arr = dnums.as_array().unwrap();
+        let offset = if !arr.is_empty() {
+            parse_usize_array(&arr[0])
+        } else {
+            Vec::new()
+        };
+        let collapsed = if arr.len() > 1 {
+            parse_usize_array(&arr[1])
+        } else {
+            Vec::new()
+        };
+        let start_map = if arr.len() > 2 {
+            parse_usize_array(&arr[2])
+        } else {
+            Vec::new()
+        };
+        (offset, collapsed, start_map)
+    } else {
+        (
+            parse_usize_array(&dnums["offset_dims"]),
+            parse_usize_array(&dnums["collapsed_slice_dims"]),
+            parse_usize_array(&dnums["start_index_map"]),
+        )
+    };
+
+    let r_op = operand.ndim();
+
+    // 1. Determine index tuple shape from start_indices
+    let r_idx = start_indices.ndim();
+    let k = start_index_map.len();
+    let index_tuple_shape: &[usize] = if r_idx > 0 && k > 0 && start_indices.shape[r_idx - 1] == k {
+        &start_indices.shape[..r_idx - 1]
+    } else {
+        &start_indices.shape
+    };
+
+    // 2. Identify uncollapsed slice dimensions
+    let uncollapsed_slice_dims: Vec<usize> = (0..r_op)
+        .filter(|d| !collapsed_slice_dims.contains(d))
+        .collect();
+
+    // 3. Build expected output shape according to JAX gather semantics
+    let out_rank = index_tuple_shape.len() + uncollapsed_slice_dims.len();
+    let mut out_shape = vec![0; out_rank];
+    let mut idx_tuple_iter = index_tuple_shape.iter().copied();
+
+    for d_out in 0..out_rank {
+        if let Some(offset_pos) = offset_dims.iter().position(|&od| od == d_out) {
+            let op_dim = uncollapsed_slice_dims[offset_pos];
+            out_shape[d_out] = slice_sizes[op_dim];
+        } else {
+            out_shape[d_out] = idx_tuple_iter.next().unwrap_or(1);
+        }
+    }
+
+    let total_out_len: usize = if out_shape.is_empty() {
+        1
+    } else {
+        out_shape.iter().product()
+    };
+    let out_strides = compute_strides(&out_shape);
+    let op_strides = compute_strides(&operand.shape);
+
+    // 4. Candidate starting index ranges for each operand dimension
+    let candidate_ranges: Vec<Vec<usize>> = (0..r_op)
+        .map(|d| {
+            if start_index_map.contains(&d) {
+                let slice_sz = slice_sizes.get(d).copied().unwrap_or(1);
+                let max_start = operand.shape[d].saturating_sub(slice_sz);
+                (0..=max_start).collect()
+            } else {
+                vec![0]
+            }
+        })
+        .collect();
+
+    let candidate_counts: Vec<usize> = candidate_ranges.iter().map(|r| r.len()).collect();
+    let total_candidates: usize = candidate_counts.iter().product();
+    let candidate_strides = compute_strides(&candidate_counts);
+
+    let mut out_elements = Vec::with_capacity(total_out_len);
+    let mut out_multi = vec![0; out_rank];
+    let mut slice_offsets = vec![0; r_op];
+    let mut candidate_multi = vec![0; r_op];
+    let mut op_multi = vec![0; r_op];
+
+    // 5. Gather dependencies for each output element
+    for out_flat in 0..total_out_len {
+        flat_to_multi_idx(out_flat, &out_strides, &mut out_multi);
+
+        // Compute intra-slice offsets for each operand dimension
+        for d in 0..r_op {
+            if collapsed_slice_dims.contains(&d) {
+                slice_offsets[d] = 0;
+            } else if let Some(pos) = uncollapsed_slice_dims.iter().position(|&ud| ud == d) {
+                let od = offset_dims[pos];
+                slice_offsets[d] = out_multi[od];
+            } else {
+                slice_offsets[d] = 0;
+            }
+        }
+
+        let mut d1_accumulated = D1Set::new();
+
+        // Union dependency sets across all candidate starting index positions
+        for c_flat in 0..total_candidates {
+            flat_to_multi_idx(c_flat, &candidate_strides, &mut candidate_multi);
+
+            for d in 0..r_op {
+                let start_idx = candidate_ranges[d][candidate_multi[d]];
+                op_multi[d] = start_idx + slice_offsets[d];
+            }
+
+            let op_flat = multi_to_flat_idx(&op_multi, &op_strides);
+            d1_accumulated = union_u32(&d1_accumulated, &operand.elements[op_flat].d1);
+        }
+
+        out_elements.push(DependencyNode { d1: d1_accumulated });
+    }
+
+    TensorNode::new(out_elements, out_shape)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use smallvec::smallvec;
+
+    fn make_node(d1_val: u32) -> DependencyNode {
+        DependencyNode {
+            d1: smallvec![d1_val],
+        }
+    }
+
+    #[test]
+    fn test_eval_gather_2d_row_indexing() {
+        // Create 3x2 matrix:
+        // Row 0: [0, 1]
+        // Row 1: [2, 3]
+        // Row 2: [4, 5]
+        let elements: Vec<DependencyNode> = (0..6).map(make_node).collect();
+        let operand = TensorNode::new(elements, vec![3, 2]);
+
+        // start_indices shape: [2, 1] (picking 2 rows)
+        let indices = TensorNode::new(vec![DependencyNode::empty(); 2], vec![2, 1]);
+
+        let params = serde_json::json!({
+            "slice_sizes": [1, 2],
+            "dimension_numbers": {
+                "offset_dims": [1],
+                "collapsed_slice_dims": [0],
+                "start_index_map": [0]
+            }
+        });
+
+        let gathered = eval_gather(&operand, &indices, &params);
+
+        // Output shape should be [2, 2]
+        assert_eq!(gathered.shape, vec![2, 2]);
+
+        // Out[0, 0] should depend on column 0 across all candidate rows -> {0, 2, 4}
+        assert_eq!(gathered.elements[0].d1.as_slice(), &[0, 2, 4]);
+
+        // Out[0, 1] should depend on column 1 across all candidate rows -> {1, 3, 5}
+        assert_eq!(gathered.elements[1].d1.as_slice(), &[1, 3, 5]);
+    }
+}

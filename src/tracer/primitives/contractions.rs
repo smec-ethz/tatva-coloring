@@ -1,0 +1,156 @@
+use serde_json::Value;
+
+use crate::tracer::accumulator::CouplingAccumulator;
+use crate::tracer::primitives::parse_usize_array;
+use crate::tracer::sets::{D1Set, DependencyNode, union_u32};
+use crate::tracer::tensor::{TensorNode, compute_strides, flat_to_multi_idx, multi_to_flat_idx};
+
+/// Evaluates axis reduction (reduce_sum) by unioning dependency sets along reduced axes.
+pub fn eval_reduce_sum(a: &TensorNode, params: &Value) -> TensorNode {
+    let axes = parse_usize_array(&params["axes"]);
+    if axes.is_empty() || a.ndim() == 0 {
+        return a.clone();
+    }
+
+    let in_shape = &a.shape;
+    let kept_axes: Vec<usize> = (0..a.ndim()).filter(|axis| !axes.contains(axis)).collect();
+
+    let out_shape: Vec<usize> = kept_axes.iter().map(|&d| in_shape[d]).collect();
+    let total_out_len: usize = if out_shape.is_empty() {
+        1
+    } else {
+        out_shape.iter().product()
+    };
+
+    let in_strides = compute_strides(in_shape);
+    let out_strides = compute_strides(&out_shape);
+
+    let mut out_elements = vec![DependencyNode::default(); total_out_len];
+    let mut in_multi = vec![0; a.ndim()];
+    let mut out_multi = vec![0; out_shape.len()];
+
+    for (in_flat, in_node) in a.elements.iter().enumerate() {
+        flat_to_multi_idx(in_flat, &in_strides, &mut in_multi);
+
+        for (out_dim, &in_dim) in kept_axes.iter().enumerate() {
+            out_multi[out_dim] = in_multi[in_dim];
+        }
+
+        let out_flat = multi_to_flat_idx(&out_multi, &out_strides);
+
+        out_elements[out_flat].d1 = union_u32(&out_elements[out_flat].d1, &in_node.d1);
+    }
+
+    TensorNode::new(out_elements, out_shape)
+}
+
+/// Evaluates dot_general (matrix multiplication / tensor contractions).
+pub fn eval_dot_general(
+    lhs: &TensorNode,
+    rhs: &TensorNode,
+    params: &Value,
+    acc: &mut CouplingAccumulator,
+) -> TensorNode {
+    let dim_nums = &params["dimension_numbers"];
+    let lhs_contract = parse_usize_array(&dim_nums[0][0]);
+    let rhs_contract = parse_usize_array(&dim_nums[0][1]);
+    let lhs_batch = parse_usize_array(&dim_nums[1][0]);
+    let rhs_batch = parse_usize_array(&dim_nums[1][1]);
+
+    let lhs_free: Vec<usize> = (0..lhs.ndim())
+        .filter(|d| !lhs_contract.contains(d) && !lhs_batch.contains(d))
+        .collect();
+    let rhs_free: Vec<usize> = (0..rhs.ndim())
+        .filter(|d| !rhs_contract.contains(d) && !rhs_batch.contains(d))
+        .collect();
+
+    let mut out_shape = Vec::new();
+    for &d in &lhs_batch {
+        out_shape.push(lhs.shape[d]);
+    }
+    for &d in &lhs_free {
+        out_shape.push(lhs.shape[d]);
+    }
+    for &d in &rhs_free {
+        out_shape.push(rhs.shape[d]);
+    }
+
+    let contract_shape: Vec<usize> = lhs_contract.iter().map(|&d| lhs.shape[d]).collect();
+    let total_out_len: usize = if out_shape.is_empty() {
+        1
+    } else {
+        out_shape.iter().product()
+    };
+    let total_contract_len: usize = if contract_shape.is_empty() {
+        1
+    } else {
+        contract_shape.iter().product()
+    };
+
+    let lhs_strides = compute_strides(&lhs.shape);
+    let rhs_strides = compute_strides(&rhs.shape);
+    let out_strides = compute_strides(&out_shape);
+    let contract_strides = compute_strides(&contract_shape);
+
+    let mut out_elements = vec![DependencyNode::default(); total_out_len];
+
+    let n_batch = lhs_batch.len();
+    let n_lhs_free = lhs_free.len();
+
+    let mut out_multi = vec![0; out_shape.len()];
+    let mut contract_multi = vec![0; contract_shape.len()];
+    let mut lhs_multi = vec![0; lhs.ndim()];
+    let mut rhs_multi = vec![0; rhs.ndim()];
+
+    for out_flat in 0..total_out_len {
+        flat_to_multi_idx(out_flat, &out_strides, &mut out_multi);
+
+        let batch_indices = &out_multi[..n_batch];
+        let lhs_free_indices = &out_multi[n_batch..n_batch + n_lhs_free];
+        let rhs_free_indices = &out_multi[n_batch + n_lhs_free..];
+
+        let mut d1_accumulated = D1Set::new();
+
+        for c_flat in 0..total_contract_len {
+            flat_to_multi_idx(c_flat, &contract_strides, &mut contract_multi);
+
+            for (idx, &d) in lhs_batch.iter().enumerate() {
+                lhs_multi[d] = batch_indices[idx];
+            }
+            for (idx, &d) in lhs_free.iter().enumerate() {
+                lhs_multi[d] = lhs_free_indices[idx];
+            }
+            for (idx, &d) in lhs_contract.iter().enumerate() {
+                lhs_multi[d] = contract_multi[idx];
+            }
+
+            for (idx, &d) in rhs_batch.iter().enumerate() {
+                rhs_multi[d] = batch_indices[idx];
+            }
+            for (idx, &d) in rhs_free.iter().enumerate() {
+                rhs_multi[d] = rhs_free_indices[idx];
+            }
+            for (idx, &d) in rhs_contract.iter().enumerate() {
+                rhs_multi[d] = contract_multi[idx];
+            }
+
+            let lhs_flat = multi_to_flat_idx(&lhs_multi, &lhs_strides);
+            let rhs_flat = multi_to_flat_idx(&rhs_multi, &rhs_strides);
+
+            let node_lhs = &lhs.elements[lhs_flat];
+            let node_rhs = &rhs.elements[rhs_flat];
+
+            // Record cross-interactions: LHS_k * RHS_k if both contain active DOFs
+            if !node_lhs.d1.is_empty() && !node_rhs.d1.is_empty() {
+                acc.record_cross_interactions(&node_lhs.d1, &node_rhs.d1);
+            }
+
+            let product_d1 = union_u32(&node_lhs.d1, &node_rhs.d1);
+            d1_accumulated = union_u32(&d1_accumulated, &product_d1);
+        }
+
+        out_elements[out_flat] = DependencyNode { d1: d1_accumulated };
+    }
+
+    TensorNode::new(out_elements, out_shape)
+}
