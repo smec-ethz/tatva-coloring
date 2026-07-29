@@ -7,8 +7,6 @@ Provides lightweight typing hints and user-facing docs when importing
 
 from __future__ import annotations
 
-from typing import List, Tuple
-
 import numpy as np
 from numpy.typing import NDArray
 
@@ -19,8 +17,11 @@ try:
     from ._tatva_coloring import (  # ty:ignore[unresolved-import]
         distance2_colors as _distance2_colors_ext,
     )
-    from ._tatva_coloring import (  # ty:ignore[unresolved-import]
-        trace_jaxpr_to_csr as _trace_jaxpr_to_csr_ext,
+    from ._tatva_coloring import (  # ty: ignore[unresolved-import]
+        parse_and_print_jaxpr as _parse_and_print_jaxpr,
+    )
+    from ._tatva_coloring import (  # ty: ignore[unresolved-import]
+        trace_hessian_sparsity as _trace_hessian_sparsity,
     )
 except ImportError:
     _distance2_color_and_seeds_ext = None
@@ -29,7 +30,6 @@ except ImportError:
 
 
 __all__ = ["distance2_color_and_seeds", "distance2_colors", "trace_jaxpr_to_csr"]
-
 
 
 def distance2_colors(row_ptr: NDArray, col_idx: NDArray, n_dofs: int) -> NDArray:
@@ -55,7 +55,7 @@ def distance2_colors(row_ptr: NDArray, col_idx: NDArray, n_dofs: int) -> NDArray
 
 def distance2_color_and_seeds(
     row_ptr: NDArray, col_idx: NDArray, n_dofs: int
-) -> Tuple[NDArray, List[NDArray]]:
+) -> tuple[NDArray, list[NDArray]]:
     """Color the distance-2 graph induced by a CSR sparse matrix.
 
     Args:
@@ -77,27 +77,27 @@ def distance2_color_and_seeds(
     return _distance2_color_and_seeds_ext(row_ptr_arr, col_idx_arr, n_dofs)
 
 
-def trace_jaxpr_to_csr(closed_jaxpr, n_dofs: int, include_diagonal: bool = True):
+def trace_jaxpr_to_csr(closed_jaxpr, n_dofs: int, full_symmetric: bool = True, first_n: int | None = None):
     """Trace a ClosedJaxpr and return a SciPy CSR sparse matrix of structural sparsity pattern.
 
     Args:
         closed_jaxpr: JAX ClosedJaxpr AST object.
         n_dofs: Number of input degrees of freedom.
-        include_diagonal: Whether to include 1st-order diagonal self-dependencies.
+        full_symmetric: Whether to include lower and upper triangular coordinate pairs.
 
     Returns:
         csr_matrix: scipy.sparse.csr_matrix containing boolean sparsity pattern.
     """
-    if _trace_jaxpr_to_csr_ext is None:
-        raise ImportError(
-            "tatva_color extension is not built. Run `maturin develop`."
-        )
-
-    res = _trace_jaxpr_to_csr_ext(closed_jaxpr, n_dofs, include_diagonal)
     import scipy.sparse as sps
-    return sps.csr_matrix(
-        (res.data, res.indices, res.indptr),
+
+    from .jaxpr import export_jaxpr_to_json
+
+    json_str = export_jaxpr_to_json(closed_jaxpr)
+    rows, cols = _trace_hessian_sparsity(json_str, full_symmetric, first_n)
+    data = np.ones(len(rows), dtype=bool)
+
+    return sps.coo_matrix(
+        (data, (rows, cols)),
         shape=(n_dofs, n_dofs),
         dtype=bool,
-    )
-
+    ).tocsr()
