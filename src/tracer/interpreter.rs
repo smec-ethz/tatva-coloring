@@ -20,7 +20,8 @@ pub type OutTensors = SmallVec<[TensorNode; 1]>;
 
 /// Main entry point: Executes a JAXPR computational graph top-to-bottom.
 pub fn execute_jaxpr(jaxpr: &Jaxpr, env: &mut Environment, acc: &mut CouplingAccumulator) {
-    for eqn in &jaxpr.eqns {
+    for (i, eqn) in jaxpr.eqns.iter().enumerate() {
+        println!("Executing equation: {:?}", i);
         eval_equation(eqn, env, acc);
     }
 }

@@ -76,22 +76,11 @@ impl Environment {
                     ref_counts[*var_id] += 1;
                 }
             }
-
-            // inspect parameters for nested sub-jaxprs (e.g. scan, cond, remat)
-            Self::scan_nested_params(&eqn.params, ref_counts);
         }
 
         // count variables required by the final output
         for &outvar in &jaxpr.outvars {
             ref_counts[outvar] += 1;
-        }
-    }
-
-    fn scan_nested_params(params: &serde_json::Value, ref_counts: &mut [usize]) {
-        if let Some(sub_jaxpr_val) = params.get("jaxpr")
-            && let Ok(sub_jaxpr) = serde_json::from_value::<Jaxpr>(sub_jaxpr_val.clone())
-        {
-            Self::scan_ref_counts(&sub_jaxpr, ref_counts);
         }
     }
 

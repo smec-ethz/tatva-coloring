@@ -22,8 +22,7 @@ pub fn eval_scan(
     // Parse sub-JAXPR (handles direct Jaxpr or ClosedJaxpr {"jaxpr": ...})
     let sub_jaxpr_val = params
         .get("jaxpr")
-        .or_else(|| params.get("subjaxpr"))
-        .expect("Missing sub-jaxpr parameter in scan");
+        .expect("Missing jaxpr parameter in scan");
     let sub_jaxpr = parse_sub_jaxpr(sub_jaxpr_val).expect("Failed to parse scan sub-jaxpr");
 
     // 2. Partition inputs: [consts..., carry..., xs...]
@@ -44,6 +43,7 @@ pub fn eval_scan(
 
         // Create isolated environment for nested sub-JAXPR
         let mut sub_env = Environment::from_jaxpr(&sub_jaxpr);
+        sub_env.init_inputs(&sub_jaxpr);
 
         // Bind sub-JAXPR input variables (invars)
         let mut invar_idx = 0;
