@@ -326,14 +326,24 @@ pub fn eval_concrete_gather(
         .filter(|d| !collapsed_slice_dims.contains(d))
         .collect();
 
-    let out_rank = index_tuple_shape.len() + uncollapsed_slice_dims.len();
+    let max_offset_dim = offset_dims
+        .iter()
+        .copied()
+        .max()
+        .map(|m| m + 1)
+        .unwrap_or(0);
+    let out_rank = (index_tuple_shape.len() + uncollapsed_slice_dims.len()).max(max_offset_dim);
     let mut out_shape = vec![0; out_rank];
     let mut idx_tuple_iter = index_tuple_shape.iter().copied();
 
     for d_out in 0..out_rank {
         if let Some(offset_pos) = offset_dims.iter().position(|&od| od == d_out) {
-            let op_dim = uncollapsed_slice_dims[offset_pos];
-            out_shape[d_out] = slice_sizes[op_dim];
+            if offset_pos < uncollapsed_slice_dims.len() {
+                let op_dim = uncollapsed_slice_dims[offset_pos];
+                out_shape[d_out] = slice_sizes.get(op_dim).copied().unwrap_or(1);
+            } else {
+                out_shape[d_out] = 1;
+            }
         } else {
             out_shape[d_out] = idx_tuple_iter.next().unwrap_or(1);
         }
@@ -365,8 +375,16 @@ pub fn eval_concrete_gather(
             if collapsed_slice_dims.contains(&d) {
                 slice_offsets[d] = 0;
             } else if let Some(pos) = uncollapsed_slice_dims.iter().position(|&ud| ud == d) {
-                let od = offset_dims[pos];
-                slice_offsets[d] = out_multi[od];
+                if pos < offset_dims.len() {
+                    let od = offset_dims[pos];
+                    slice_offsets[d] = if od < out_multi.len() {
+                        out_multi[od]
+                    } else {
+                        0
+                    };
+                } else {
+                    slice_offsets[d] = 0;
+                }
             } else {
                 slice_offsets[d] = 0;
             }
