@@ -25,10 +25,33 @@ pub fn eval_broadcast_in_dim(a: &TensorNode, params: &Value) -> TensorNode {
 
 /// Evaluates slice primitive.
 pub fn eval_slice(a: &TensorNode, params: &Value) -> TensorNode {
+    let ndim = a.ndim();
+    if ndim == 0 {
+        return a.clone();
+    }
+
     let start = parse_usize_array(&params["start_indices"]);
+    let start_bounds = if start.len() == ndim {
+        start
+    } else {
+        vec![0; ndim]
+    };
+
     let limit = parse_usize_array(&params["limit_indices"]);
+    let limit_bounds = if limit.len() == ndim {
+        limit
+    } else {
+        a.shape.clone()
+    };
+
     let strides = parse_usize_array(&params["strides"]);
-    a.slice(&start, &limit, &strides)
+    let stride_bounds = if strides.len() == ndim {
+        strides
+    } else {
+        vec![1; ndim]
+    };
+
+    a.slice(&start_bounds, &limit_bounds, &stride_bounds)
 }
 
 /// Evaluates squeeze primitive.
@@ -259,5 +282,22 @@ mod tests {
 
         // Out[0, 1] should depend on column 1 across all candidate rows -> {1, 3, 5}
         assert_eq!(gathered.elements[1].d1.as_slice(), &[1, 3, 5]);
+    }
+
+    #[test]
+    fn test_eval_slice_null_strides() {
+        let elements: Vec<DependencyNode> = (0..6).map(make_node).collect();
+        let operand = TensorNode::new(elements, vec![3, 2]);
+
+        // params with null strides
+        let params = serde_json::json!({
+            "start_indices": [1, 0],
+            "limit_indices": [3, 2],
+            "strides": null
+        });
+
+        let sliced = eval_slice(&operand, &params);
+        assert_eq!(sliced.shape, vec![2, 2]);
+        assert_eq!(sliced.elements.len(), 4);
     }
 }

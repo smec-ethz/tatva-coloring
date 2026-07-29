@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 pub type VarId = usize;
+pub type VarShapes = HashMap<VarId, Vec<usize>>;
 
 /// An input to an equation can be either a Variable ID or a Literal constant value.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -29,7 +30,7 @@ pub struct Jaxpr {
     pub outvars: Vec<VarId>,
     pub eqns: Vec<JaxprEqn>,
     /// Array shapes for each variable ID
-    pub var_shapes: HashMap<VarId, Vec<usize>>,
+    pub var_shapes: VarShapes,
     /// Total number of unique variables in the graph
     pub num_total_vars: usize,
 }

@@ -1,9 +1,52 @@
+use std::collections::HashMap;
+
 use serde_json::Value;
+use smallvec::SmallVec;
 
 use crate::tracer::accumulator::CouplingAccumulator;
+use crate::tracer::interpreter::OutTensors;
+use crate::tracer::jaxpr::VarId;
 use crate::tracer::primitives::{parse_axes, parse_usize_array};
 use crate::tracer::sets::{D1Set, DependencyNode, union_u32};
 use crate::tracer::tensor::{TensorNode, compute_strides, flat_to_multi_idx, multi_to_flat_idx};
+
+/// Evaluates dense non-linear linear-algebra primitives
+/// ("lu", "custom_linear_solve", "triangular_solve", "lu_solve", "cholesky", "eig", "eigh", "qr", "svd").
+pub fn eval_dense_linalg(
+    in_tensors: &[TensorNode],
+    outvars: &[VarId],
+    var_shapes: &HashMap<VarId, Vec<usize>>,
+    acc: &mut CouplingAccumulator,
+) -> OutTensors {
+    let mut union_d1 = D1Set::new();
+    for tensor in in_tensors {
+        for node in &tensor.elements {
+            if !node.d1.is_empty() {
+                union_d1 = union_u32(&union_d1, &node.d1);
+            }
+        }
+    }
+
+    if !union_d1.is_empty() {
+        acc.record_self_interactions(&union_d1);
+    }
+
+    let mut out_tensors = SmallVec::with_capacity(outvars.len());
+    let node = DependencyNode { d1: union_d1 };
+
+    for &out_var_id in outvars {
+        let shape = var_shapes.get(&out_var_id).cloned().unwrap_or_default();
+        let len: usize = if shape.is_empty() {
+            1
+        } else {
+            shape.iter().product()
+        };
+        let elements = vec![node.clone(); len];
+        out_tensors.push(TensorNode::new(elements, shape));
+    }
+
+    out_tensors
+}
 
 /// Evaluates axis reductions (reduce_sum, reduce_max, reduce_min, reduce_and, reduce_or, reduce_prod, reduce_xor)
 /// by unioning dependency sets along reduced axes.
@@ -181,5 +224,36 @@ mod tests {
         let params_single = serde_json::json!({ "axes": 0 });
         let out_single = eval_reduce(&tensor, &params_single);
         assert_eq!(out_single.shape, vec![2]);
+    }
+
+    #[test]
+    fn test_eval_dense_linalg_lu() {
+        let node1 = DependencyNode::singleton(0);
+        let node2 = DependencyNode::singleton(1);
+        let in_matrix = TensorNode::new(
+            vec![node1.clone(), node2.clone(), node1.clone(), node2.clone()],
+            vec![2, 2],
+        );
+
+        let mut var_shapes = HashMap::new();
+        var_shapes.insert(10, vec![2, 2]); // LU factors
+        var_shapes.insert(11, vec![2]); // Pivots
+
+        let outvars = vec![10, 11];
+        let mut acc = CouplingAccumulator::new();
+
+        let outputs = eval_dense_linalg(&[in_matrix], &outvars, &var_shapes, &mut acc);
+
+        assert_eq!(outputs.len(), 2);
+        assert_eq!(outputs[0].shape, vec![2, 2]);
+        assert_eq!(outputs[1].shape, vec![2]);
+
+        // Verify every output element has union d1 set [0, 1]
+        assert_eq!(outputs[0].elements[0].d1.as_slice(), &[0, 1]);
+        assert_eq!(outputs[1].elements[0].d1.as_slice(), &[0, 1]);
+
+        // Verify dense self-coupling recorded (pair 0-1)
+        let (rows, _cols) = acc.finalize(false);
+        assert!(!rows.is_empty());
     }
 }

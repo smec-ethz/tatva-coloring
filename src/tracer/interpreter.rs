@@ -2,8 +2,10 @@ use smallvec::{SmallVec, smallvec};
 
 use crate::tracer::accumulator::CouplingAccumulator;
 use crate::tracer::env::Environment;
-use crate::tracer::jaxpr::{Jaxpr, JaxprEqn};
-use crate::tracer::primitives::contractions::{eval_dot_general, eval_reduce_sum};
+use crate::tracer::jaxpr::{Jaxpr, JaxprEqn, VarShapes};
+use crate::tracer::primitives::contractions::{
+    eval_dense_linalg, eval_dot_general, eval_reduce_sum,
+};
 use crate::tracer::primitives::elementwise::{
     eval_binary_nonlinear_general, eval_div, eval_integer_pow, eval_linear_binary, eval_mul,
     eval_pow, eval_select_n, eval_unary_nonlinear, eval_zero_dep_binary,
@@ -23,12 +25,17 @@ pub type OutTensors = SmallVec<[TensorNode; 1]>;
 pub fn execute_jaxpr(jaxpr: &Jaxpr, env: &mut Environment, acc: &mut CouplingAccumulator) {
     for (i, eqn) in jaxpr.eqns.iter().enumerate() {
         println!("Executing equation: {:?}", i);
-        eval_equation(eqn, env, acc);
+        eval_equation(eqn, env, acc, &jaxpr.var_shapes);
     }
 }
 
 /// Evaluates a single JAXPR equation by dispatching to specialized primitive modules.
-fn eval_equation(eqn: &JaxprEqn, env: &mut Environment, acc: &mut CouplingAccumulator) {
+fn eval_equation(
+    eqn: &JaxprEqn,
+    env: &mut Environment,
+    acc: &mut CouplingAccumulator,
+    var_shapes: &VarShapes,
+) {
     // 1. Resolve input atoms into owned TensorNodes
     let in_tensors: Vec<TensorNode> = eqn
         .invars
@@ -68,16 +75,27 @@ fn eval_equation(eqn: &JaxprEqn, env: &mut Environment, acc: &mut CouplingAccumu
             )]
         }
 
-        // --- NON-LINEAR UNARY & FACTORIZATIONS ---
+        // --- NON-LINEAR UNARY ---
         "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "exp" | "exp2" | "expm1" | "log"
         | "log1p" | "log2" | "sqrt" | "rsqrt" | "cbrt" | "tanh" | "sinh" | "cosh" | "atanh"
-        | "asinh" | "acosh" | "erf" | "erfc" | "logistic" | "abs" | "lu" => {
+        | "asinh" | "acosh" | "erf" | "erfc" | "logistic" | "abs" => {
             smallvec![eval_unary_nonlinear(&in_tensors[0], acc)]
         }
         "integer_pow" => {
             let y = eqn.params.get("y").and_then(|v| v.as_i64()).unwrap_or(1);
             smallvec![eval_integer_pow(&in_tensors[0], y, acc)]
         }
+
+        // --- DENSE LINEAR ALGEBRA OPERATORS ---
+        "lu"
+        | "custom_linear_solve"
+        | "triangular_solve"
+        | "lu_solve"
+        | "cholesky"
+        | "eig"
+        | "eigh"
+        | "qr"
+        | "svd" => eval_dense_linalg(&in_tensors, &eqn.outvars, var_shapes, acc),
 
         // --- LAYOUT & SPATIAL TRANSFORMATIONS ---
         "reshape" => smallvec![eval_reshape(&in_tensors[0], &eqn.params)],
