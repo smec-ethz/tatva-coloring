@@ -24,6 +24,19 @@ impl TensorNode {
         Self { elements, shape }
     }
 
+    /// Creates a TensorNode with zero dependencies for a given shape.
+    pub fn empty(shape: Vec<usize>) -> Self {
+        let total_len: usize = if shape.is_empty() {
+            1
+        } else {
+            shape.iter().product()
+        };
+        Self {
+            elements: vec![DependencyNode::default(); total_len],
+            shape,
+        }
+    }
+
     /// Creates a 0D scalar TensorNode with zero dependencies (used for constant literals).
     pub fn scalar_empty() -> Self {
         Self {

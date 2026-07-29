@@ -1,9 +1,12 @@
+use ndarray::{ArrayD, IxDyn};
+
 use crate::tracer::jaxpr::{Atom, Jaxpr, VarId};
 use crate::tracer::sets::DependencyNode;
 use crate::tracer::tensor::TensorNode;
 
 pub struct Environment {
     pub nodes: Vec<Option<TensorNode>>,
+    pub values: Vec<Option<ArrayD<f64>>>,
     pub ref_counts: Vec<usize>,
 }
 
@@ -15,6 +18,7 @@ impl Environment {
 
         Self {
             nodes: vec![None; jaxpr.num_total_vars],
+            values: vec![None; jaxpr.num_total_vars],
             ref_counts,
         }
     }
@@ -42,6 +46,7 @@ impl Environment {
             .collect();
 
         self.insert(*u_var_id, TensorNode::new(u_elements, u_shape.clone()));
+        self.insert_val(*u_var_id, ArrayD::zeros(IxDyn(u_shape)));
 
         // 2. Initialize secondary inputs (parameters) with empty dependencies
         for param_var_id in &jaxpr.invars[1..] {
@@ -53,6 +58,7 @@ impl Environment {
             };
             let elements = vec![DependencyNode::empty(); len];
             self.insert(*param_var_id, TensorNode::new(elements, shape.clone()));
+            self.insert_val(*param_var_id, ArrayD::zeros(IxDyn(shape)));
         }
 
         // 3. Initialize literal constant variables (constvars) with empty dependencies
@@ -65,6 +71,7 @@ impl Environment {
             };
             let elements = vec![DependencyNode::empty(); len];
             self.insert(*const_var_id, TensorNode::new(elements, shape.clone()));
+            self.insert_val(*const_var_id, ArrayD::zeros(IxDyn(shape)));
         }
     }
 
@@ -92,6 +99,27 @@ impl Environment {
             self.nodes.len()
         );
         self.nodes[var_id] = Some(tensor);
+    }
+
+    pub fn insert_val(&mut self, var_id: VarId, val: ArrayD<f64>) {
+        debug_assert!(
+            var_id < self.values.len(),
+            "VarId {} exceeds total variables ({})",
+            var_id,
+            self.values.len()
+        );
+        self.values[var_id] = Some(val);
+    }
+
+    pub fn get_val(&self, var_id: VarId) -> Option<&ArrayD<f64>> {
+        self.values.get(var_id).and_then(|v| v.as_ref())
+    }
+
+    pub fn resolve_atom_val(&self, atom: &Atom) -> Option<ArrayD<f64>> {
+        match atom {
+            Atom::Var(var_id) => self.get_val(*var_id).cloned(),
+            Atom::Literal(val) => Some(ArrayD::from_elem(IxDyn(&[]), *val)),
+        }
     }
 
     /// Retrieves a variable by `var_id`.

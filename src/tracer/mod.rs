@@ -1,4 +1,5 @@
 pub mod accumulator;
+pub mod concrete;
 pub mod env;
 pub mod interpreter;
 pub mod jaxpr;

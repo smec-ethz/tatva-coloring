@@ -63,6 +63,8 @@ pub fn execute_jaxpr(
     false
 }
 
+use crate::tracer::concrete::try_concrete_eval;
+
 /// Evaluates a single JAXPR equation by dispatching to specialized primitive modules.
 fn eval_equation(
     eqn: &JaxprEqn,
@@ -73,12 +75,20 @@ fn eval_equation(
     debug: bool,
     path: &[usize],
 ) -> bool {
-    // 1. Resolve input atoms into owned TensorNodes
+    // 1. Resolve input atoms into owned TensorNodes & concrete values
     let in_tensors: Vec<TensorNode> = eqn
         .invars
         .iter()
         .map(|atom| env.resolve_atom(atom))
         .collect();
+
+    let in_vals: Vec<Option<ndarray::ArrayD<f64>>> = eqn
+        .invars
+        .iter()
+        .map(|atom| env.resolve_atom_val(atom))
+        .collect();
+
+    let concrete_out = try_concrete_eval(eqn.primitive.as_str(), &in_vals, &eqn.params);
 
     // 2. Dispatch primitive logic
     let out_tensors: OutTensors = match eqn.primitive.as_str() {
@@ -99,6 +109,15 @@ fn eval_equation(
         | "shift_right_arithmetic" => {
             smallvec![eval_zero_dep_binary(&in_tensors[0], &in_tensors[1])]
         }
+        "not" | "floor" | "ceil" | "round" | "sign" | "is_finite" | "is_nan" | "argmax"
+        | "argmin" => {
+            let oshp = if !in_tensors.is_empty() {
+                in_tensors[0].shape.clone()
+            } else {
+                Vec::new()
+            };
+            smallvec![TensorNode::empty(oshp)]
+        }
         "select_n" => smallvec![eval_select_n(&in_tensors)],
         "neg"
         | "convert_element_type"
@@ -106,17 +125,8 @@ fn eval_equation(
         | "stop_gradient"
         | "real"
         | "imag"
-        | "not"
         | "conj"
         | "device_put"
-        | "floor"
-        | "ceil"
-        | "round"
-        | "sign"
-        | "is_finite"
-        | "is_nan"
-        | "argmax"
-        | "argmin"
         | "debug_print"
         | "debug_callback"
         | "pure_callback"
@@ -177,7 +187,15 @@ fn eval_equation(
         "slice" => smallvec![eval_slice(&in_tensors[0], &eqn.params)],
         "dynamic_slice" => smallvec![eval_dynamic_slice(&in_tensors[0], &eqn.params)],
         "squeeze" => smallvec![eval_squeeze(&in_tensors[0], &eqn.params)],
-        "gather" => smallvec![eval_gather(&in_tensors[0], &in_tensors[1], &eqn.params)],
+        "gather" => {
+            let indices_val = in_vals.get(1).and_then(|v| v.as_ref());
+            smallvec![eval_gather(
+                &in_tensors[0],
+                &in_tensors[1],
+                indices_val,
+                &eqn.params
+            )]
+        }
         "scatter" | "scatter-add" | "scatter-sub" | "scatter-mul" | "scatter-min"
         | "scatter-max" => smallvec![eval_scatter(eqn.primitive.as_str(), &in_tensors, acc)],
         "dynamic_update_slice" => smallvec![eval_dynamic_update_slice(&in_tensors, acc)],
@@ -246,7 +264,13 @@ fn eval_equation(
     //         .collect::<Vec<_>>()
     // );
 
-    // 3. Store output tensors into environment
+    // 3. Store output tensors and concrete values into environment
+    if let Some(cv) = concrete_out {
+        if let Some(&first_out) = eqn.outvars.first() {
+            env.insert_val(first_out, cv);
+        }
+    }
+
     for (&var_id, out_tensor) in eqn.outvars.iter().zip(out_tensors) {
         env.insert(var_id, out_tensor);
     }

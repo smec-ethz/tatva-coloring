@@ -140,8 +140,8 @@ pub fn broadcast_binary_apply<F>(a: &TensorNode, b: &TensorNode, mut op: F) -> T
 where
     F: FnMut(&DependencyNode, &DependencyNode) -> DependencyNode,
 {
-    // Fast Path 1: Equal shapes/lengths (90%+ of elementwise ops)
-    if a.len() == b.len() {
+    // Fast Path 1: Equal shapes (90%+ of elementwise ops)
+    if a.shape == b.shape {
         let elements = a
             .elements
             .iter()

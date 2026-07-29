@@ -140,16 +140,20 @@ pub fn eval_scatter(
     out
 }
 
+use ndarray::ArrayD;
+
 /// Evaluates the JAX `gather` primitive.
 ///
 /// Extracts slices from `operand` at offsets specified by `start_indices`.
-/// When numeric index values are untracked (symbolic dependency tracing),
+/// When numeric index values are provided via `indices_val`, exact 1:1 dependency
+/// routing is performed. If numeric index values are untracked (None),
 /// this function conservatively unions candidate operand elements along gathered dimensions.
-///
-/// Handles `dimension_numbers` as either:
-/// - List of lists: `[offset_dims, collapsed_slice_dims, start_index_map, ...]`
-/// - JSON Object: `{"offset_dims": [...], "collapsed_slice_dims": [...], ...}`
-pub fn eval_gather(operand: &TensorNode, start_indices: &TensorNode, params: &Value) -> TensorNode {
+pub fn eval_gather(
+    operand: &TensorNode,
+    start_indices: &TensorNode,
+    indices_val: Option<&ArrayD<f64>>,
+    params: &Value,
+) -> TensorNode {
     let slice_sizes = parse_usize_array(&params["slice_sizes"]);
     let dnums = &params["dimension_numbers"];
     // extract dimension numbers safely, supporting both array and object formats
@@ -217,63 +221,84 @@ pub fn eval_gather(operand: &TensorNode, start_indices: &TensorNode, params: &Va
     let out_strides = compute_strides(&out_shape);
     let op_strides = compute_strides(&operand.shape);
 
-    // 4. Candidate starting index ranges for each operand dimension
-    let candidate_ranges: Vec<Vec<usize>> = (0..r_op)
-        .map(|d| {
-            if start_index_map.contains(&d) {
-                let slice_sz = slice_sizes.get(d).copied().unwrap_or(1);
-                let max_start = operand.shape[d].saturating_sub(slice_sz);
-                (0..=max_start).collect()
-            } else {
-                vec![0]
-            }
-        })
-        .collect();
-
-    let mut out_elements = Vec::with_capacity(total_out_len);
-    let mut out_multi = vec![0; out_rank];
-    let mut slice_offsets = vec![0; r_op];
-    let mut op_multi = vec![0; r_op];
-
-    // 5. Gather dependencies for each output element
-    for out_flat in 0..total_out_len {
-        flat_to_multi_idx(out_flat, &out_strides, &mut out_multi);
-
-        // Compute intra-slice offsets for each operand dimension
-        for d in 0..r_op {
-            if collapsed_slice_dims.contains(&d) {
-                slice_offsets[d] = 0;
-            } else if let Some(pos) = uncollapsed_slice_dims.iter().position(|&ud| ud == d) {
-                let od = offset_dims[pos];
-                slice_offsets[d] = out_multi[od];
-            } else {
-                slice_offsets[d] = 0;
-            }
-        }
-
-        // Identify batch dimensions in output shape (dimensions not in offset_dims)
+    if let Some(idx_arr) = indices_val {
+        let idx_slice = idx_arr.as_slice();
+        let idx_strides = compute_strides(idx_arr.shape());
         let batch_dims: Vec<usize> = (0..out_rank).filter(|d| !offset_dims.contains(d)).collect();
 
-        for d in 0..r_op {
-            if let Some(pos) = start_index_map.iter().position(|&sd| sd == d) {
-                if pos < batch_dims.len() {
-                    let d_out = batch_dims[pos];
-                    let c_idx = out_multi[d_out] % candidate_ranges[d].len();
-                    op_multi[d] = candidate_ranges[d][c_idx] + slice_offsets[d];
+        let mut out_elements = Vec::with_capacity(total_out_len);
+        let mut out_multi = vec![0; out_rank];
+        let mut slice_offsets = vec![0; r_op];
+        let mut op_multi = vec![0; r_op];
+        let mut idx_tuple_multi = vec![0; index_tuple_shape.len()];
+
+        for out_flat in 0..total_out_len {
+            flat_to_multi_idx(out_flat, &out_strides, &mut out_multi);
+
+            for d in 0..r_op {
+                if collapsed_slice_dims.contains(&d) {
+                    slice_offsets[d] = 0;
+                } else if let Some(pos) = uncollapsed_slice_dims.iter().position(|&ud| ud == d) {
+                    let od = offset_dims[pos];
+                    slice_offsets[d] = out_multi[od];
                 } else {
-                    op_multi[d] = candidate_ranges[d][0] + slice_offsets[d];
+                    slice_offsets[d] = 0;
                 }
-            } else {
-                op_multi[d] = slice_offsets[d];
             }
+
+            for (i, &b_dim) in batch_dims.iter().enumerate() {
+                if i < idx_tuple_multi.len() {
+                    idx_tuple_multi[i] = out_multi[b_dim];
+                }
+            }
+
+            for d in 0..r_op {
+                if let Some(pos) = start_index_map.iter().position(|&sd| sd == d) {
+                    let start_idx_val = if let Some(idx_slice) = idx_slice {
+                        let idx_flat = if r_idx > 0 && k > 0 && start_indices.shape[r_idx - 1] == k
+                        {
+                            let mut full_idx_multi = idx_tuple_multi.clone();
+                            full_idx_multi.push(pos);
+                            multi_to_flat_idx(&full_idx_multi, &idx_strides)
+                        } else {
+                            multi_to_flat_idx(&idx_tuple_multi, &idx_strides)
+                        };
+                        if idx_flat < idx_slice.len() {
+                            idx_slice[idx_flat] as usize
+                        } else {
+                            0
+                        }
+                    } else {
+                        0
+                    };
+                    op_multi[d] = start_idx_val + slice_offsets[d];
+                } else {
+                    op_multi[d] = slice_offsets[d];
+                }
+            }
+
+            let op_flat = multi_to_flat_idx(&op_multi, &op_strides);
+            let d1_accumulated = if op_flat < operand.elements.len() {
+                operand.elements[op_flat].d1.clone()
+            } else {
+                D1Set::new()
+            };
+
+            out_elements.push(DependencyNode { d1: d1_accumulated });
         }
 
-        let op_flat = multi_to_flat_idx(&op_multi, &op_strides);
-        let d1_accumulated = operand.elements[op_flat].d1.clone();
-
-        out_elements.push(DependencyNode { d1: d1_accumulated });
+        return TensorNode::new(out_elements, out_shape);
     }
 
+    // Fallback when concrete indices are untracked: union all operand dependencies
+    let mut total_d1 = D1Set::new();
+    for node in &operand.elements {
+        if !node.d1.is_empty() {
+            total_d1 = union_u32(&total_d1, &node.d1);
+        }
+    }
+    let total_node = DependencyNode { d1: total_d1 };
+    let out_elements = vec![total_node; total_out_len];
     TensorNode::new(out_elements, out_shape)
 }
 
@@ -364,9 +389,9 @@ mod tests {
         let elements: Vec<DependencyNode> = (0..6).map(make_node).collect();
         let operand = TensorNode::new(elements, vec![3, 2]);
 
-        // start_indices shape: [2, 1] (picking 2 rows)
         let indices = TensorNode::new(vec![DependencyNode::empty(); 2], vec![2, 1]);
-
+        let idx_val =
+            ndarray::ArrayD::from_shape_vec(ndarray::IxDyn(&[2, 1]), vec![0.0, 1.0]).unwrap();
         let params = serde_json::json!({
             "slice_sizes": [1, 2],
             "dimension_numbers": {
@@ -376,7 +401,7 @@ mod tests {
             }
         });
 
-        let gathered = eval_gather(&operand, &indices, &params);
+        let gathered = eval_gather(&operand, &indices, Some(&idx_val), &params);
 
         // Output shape should be [2, 2]
         assert_eq!(gathered.shape, vec![2, 2]);
