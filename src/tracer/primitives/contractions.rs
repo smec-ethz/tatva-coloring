@@ -1,13 +1,14 @@
 use serde_json::Value;
 
 use crate::tracer::accumulator::CouplingAccumulator;
-use crate::tracer::primitives::parse_usize_array;
+use crate::tracer::primitives::{parse_axes, parse_usize_array};
 use crate::tracer::sets::{D1Set, DependencyNode, union_u32};
 use crate::tracer::tensor::{TensorNode, compute_strides, flat_to_multi_idx, multi_to_flat_idx};
 
-/// Evaluates axis reduction (reduce_sum) by unioning dependency sets along reduced axes.
-pub fn eval_reduce_sum(a: &TensorNode, params: &Value) -> TensorNode {
-    let axes = parse_usize_array(&params["axes"]);
+/// Evaluates axis reductions (reduce_sum, reduce_max, reduce_min, reduce_and, reduce_or, reduce_prod, reduce_xor)
+/// by unioning dependency sets along reduced axes.
+pub fn eval_reduce(a: &TensorNode, params: &Value) -> TensorNode {
+    let axes = parse_axes(&params["axes"], a.ndim());
     if axes.is_empty() || a.ndim() == 0 {
         return a.clone();
     }
@@ -43,6 +44,8 @@ pub fn eval_reduce_sum(a: &TensorNode, params: &Value) -> TensorNode {
 
     TensorNode::new(out_elements, out_shape)
 }
+
+pub use eval_reduce as eval_reduce_sum;
 
 /// Evaluates dot_general (matrix multiplication / tensor contractions).
 pub fn eval_dot_general(
@@ -153,4 +156,30 @@ pub fn eval_dot_general(
     }
 
     TensorNode::new(out_elements, out_shape)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_eval_reduce_axis_and_negative() {
+        let node1 = DependencyNode::singleton(0);
+        let node2 = DependencyNode::singleton(1);
+        let tensor = TensorNode::new(
+            vec![node1.clone(), node2.clone(), node1.clone(), node2.clone()],
+            vec![2, 2],
+        );
+
+        // Reduce along axis -1 (last axis)
+        let params = serde_json::json!({ "axes": -1 });
+        let out = eval_reduce(&tensor, &params);
+        assert_eq!(out.shape, vec![2]);
+        assert_eq!(out.elements[0].d1.as_slice(), &[0, 1]);
+
+        // Reduce along axis 0 as integer
+        let params_single = serde_json::json!({ "axes": 0 });
+        let out_single = eval_reduce(&tensor, &params_single);
+        assert_eq!(out_single.shape, vec![2]);
+    }
 }

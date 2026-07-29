@@ -58,6 +58,31 @@ pub fn eval_pow(a: &TensorNode, b: &TensorNode, acc: &mut CouplingAccumulator) -
     })
 }
 
+/// Evaluates zero-dependency binary comparison & logical ops (eq, ne, lt, le, gt, ge, and, or, xor).
+pub fn eval_zero_dep_binary(a: &TensorNode, b: &TensorNode) -> TensorNode {
+    broadcast_binary_apply(a, b, |_na, _nb| DependencyNode::empty())
+}
+
+/// Evaluates select_n (multiplexer / conditional choice across candidates).
+pub fn eval_select_n(in_tensors: &[TensorNode]) -> TensorNode {
+    if in_tensors.len() <= 1 {
+        return in_tensors
+            .first()
+            .cloned()
+            .unwrap_or_else(TensorNode::scalar_empty);
+    }
+    let candidates = &in_tensors[1..];
+    if candidates.len() == 1 {
+        return candidates[0].clone();
+    }
+
+    let mut out = candidates[0].clone();
+    for cand in &candidates[1..] {
+        out = eval_linear_binary(&out, cand);
+    }
+    out
+}
+
 /// Evaluates general non-linear binary ops (atan2, rem).
 pub fn eval_binary_nonlinear_general(
     a: &TensorNode,
@@ -214,4 +239,23 @@ fn broadcast_shapes(a: &[usize], b: &[usize]) -> Vec<usize> {
     }
 
     out_shape
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tracer::sets::DependencyNode;
+
+    #[test]
+    fn test_eval_zero_dep_binary_eq() {
+        let a = TensorNode::new(vec![DependencyNode::singleton(0); 3], vec![1, 3]);
+        let b = TensorNode::new(vec![DependencyNode::singleton(1); 6], vec![2, 3]);
+
+        let out = eval_zero_dep_binary(&a, &b);
+        assert_eq!(out.shape, vec![2, 3]);
+        assert_eq!(out.len(), 6);
+        for elem in &out.elements {
+            assert!(elem.is_empty());
+        }
+    }
 }

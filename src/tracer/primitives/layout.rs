@@ -7,11 +7,6 @@ use crate::tracer::tensor::{TensorNode, compute_strides, flat_to_multi_idx, mult
 /// Evaluates reshape primitive.
 pub fn eval_reshape(a: &TensorNode, params: &Value) -> TensorNode {
     let new_shape = parse_usize_array(&params["new_sizes"]);
-    println!(
-        "Reshape for a node from shape {:?} to {:?}",
-        a.shape, new_shape
-    );
-    println!("params: {:?}", params);
     a.reshape(new_shape)
 }
 
@@ -47,6 +42,42 @@ pub fn eval_squeeze(a: &TensorNode, params: &Value) -> TensorNode {
         .map(|(_, &size)| size)
         .collect();
     a.reshape(out_shape)
+}
+
+/// Evaluates iota (index sequence generator with zero dependencies).
+pub fn eval_iota(params: &Value) -> TensorNode {
+    let shape = parse_usize_array(&params["shape"]);
+    let len: usize = if shape.is_empty() {
+        1
+    } else {
+        shape.iter().product()
+    };
+    let elements = vec![DependencyNode::empty(); len];
+    TensorNode::new(elements, shape)
+}
+
+/// Evaluates scatter primitive (writing/updating target operand with updates).
+pub fn eval_scatter(in_tensors: &[TensorNode]) -> TensorNode {
+    if in_tensors.is_empty() {
+        return TensorNode::scalar_empty();
+    }
+    let operand = &in_tensors[0];
+    if in_tensors.len() < 3 {
+        return operand.clone();
+    }
+    let updates = &in_tensors[2];
+
+    let mut out = operand.clone();
+    for (i, elem) in out.elements.iter_mut().enumerate() {
+        if i < updates.elements.len() {
+            elem.d1 = union_u32(&elem.d1, &updates.elements[i].d1);
+        } else {
+            for update_node in &updates.elements {
+                elem.d1 = union_u32(&elem.d1, &update_node.d1);
+            }
+        }
+    }
+    out
 }
 
 /// Evaluates the JAX `gather` primitive.

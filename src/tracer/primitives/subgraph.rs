@@ -5,6 +5,7 @@ use crate::tracer::accumulator::CouplingAccumulator;
 use crate::tracer::env::Environment;
 use crate::tracer::interpreter::{OutTensors, execute_jaxpr};
 use crate::tracer::jaxpr::Jaxpr;
+use crate::tracer::sets::DependencyNode;
 use crate::tracer::tensor::TensorNode;
 
 /// Evaluates the JAX `scan` primitive.
@@ -20,10 +21,7 @@ pub fn eval_scan(
     let reverse = params["reverse"].as_bool().unwrap_or(false);
 
     // Parse sub-JAXPR (handles direct Jaxpr or ClosedJaxpr {"jaxpr": ...})
-    let sub_jaxpr_val = params
-        .get("jaxpr")
-        .expect("Missing jaxpr parameter in scan");
-    let sub_jaxpr = parse_sub_jaxpr(sub_jaxpr_val).expect("Failed to parse scan sub-jaxpr");
+    let sub_jaxpr = extract_sub_jaxpr(params).expect("Failed to parse scan sub-jaxpr");
 
     // 2. Partition inputs: [consts..., carry..., xs...]
     let const_tensors = &in_tensors[0..num_consts];
@@ -42,8 +40,7 @@ pub fn eval_scan(
         let xs_slices: Vec<TensorNode> = xs_tensors.iter().map(|x| slice_lead_dim(x, k)).collect();
 
         // Create isolated environment for nested sub-JAXPR
-        let mut sub_env = Environment::from_jaxpr(&sub_jaxpr);
-        sub_env.init_inputs(&sub_jaxpr);
+        let mut sub_env = create_sub_env(&sub_jaxpr);
 
         // Bind sub-JAXPR input variables (invars)
         let mut invar_idx = 0;
@@ -111,12 +108,142 @@ pub fn eval_scan(
     out_tensors
 }
 
+/// Evaluates single-pass higher-order subgraphs (e.g. `pjit`, `jit`, `remat2`, `map`).
+pub fn eval_subgraph(
+    in_tensors: &[TensorNode],
+    params: &Value,
+    acc: &mut CouplingAccumulator,
+) -> OutTensors {
+    let sub_jaxpr = match extract_sub_jaxpr(params) {
+        Ok(j) => j,
+        Err(e) => {
+            eprintln!("Warning: Failed to parse subgraph: {e}");
+            return fallback_pass_through(in_tensors, acc);
+        }
+    };
+
+    let mut sub_env = create_sub_env(&sub_jaxpr);
+
+    let num_consts = sub_jaxpr.constvars.len();
+    let num_invars = sub_jaxpr.invars.len();
+    let total_expected = num_consts + num_invars;
+    let num_inputs = in_tensors.len();
+    println!(
+        "Evaluating subgraph: constvars={}, invars={}, outvars={}, inputs={}",
+        num_consts,
+        num_invars,
+        sub_jaxpr.outvars.len(),
+        num_inputs
+    );
+
+    let bind_var = |sub_env: &mut Environment, var_id: usize, tensor: TensorNode| {
+        let expected_shape = sub_jaxpr.var_shapes.get(&var_id);
+        let adapted = match expected_shape {
+            Some(exp) if exp != &tensor.shape && tensor.len() == exp.iter().product::<usize>() => {
+                TensorNode::new(tensor.elements, exp.clone())
+            }
+            _ => tensor,
+        };
+        sub_env.insert(var_id, adapted);
+    };
+
+    if num_inputs == total_expected {
+        // Standard case: in_tensors provides [constvars..., invars...]
+        for (i, &const_var_id) in sub_jaxpr.constvars.iter().enumerate() {
+            bind_var(&mut sub_env, const_var_id, in_tensors[i].clone());
+        }
+        for (i, &in_var_id) in sub_jaxpr.invars.iter().enumerate() {
+            bind_var(&mut sub_env, in_var_id, in_tensors[num_consts + i].clone());
+        }
+    } else if num_inputs > total_expected {
+        // Extra prefix operands (e.g. cond predicate): bind from suffix
+        let offset = num_inputs - total_expected;
+        for (i, &const_var_id) in sub_jaxpr.constvars.iter().enumerate() {
+            bind_var(&mut sub_env, const_var_id, in_tensors[offset + i].clone());
+        }
+        for (i, &in_var_id) in sub_jaxpr.invars.iter().enumerate() {
+            bind_var(
+                &mut sub_env,
+                in_var_id,
+                in_tensors[offset + num_consts + i].clone(),
+            );
+        }
+    } else if num_inputs == num_invars {
+        // in_tensors provides only invars (constvars initialized by create_sub_env)
+        for (i, &in_var_id) in sub_jaxpr.invars.iter().enumerate() {
+            bind_var(&mut sub_env, in_var_id, in_tensors[i].clone());
+        }
+    } else if num_inputs > num_invars && num_consts == 0 {
+        // Extra prefix operands with no constvars
+        let offset = num_inputs - num_invars;
+        for (i, &in_var_id) in sub_jaxpr.invars.iter().enumerate() {
+            bind_var(&mut sub_env, in_var_id, in_tensors[offset + i].clone());
+        }
+    } else {
+        // Fallback matching
+        let mut const_idx = 0;
+        let mut invar_idx = 0;
+        for in_tensor in in_tensors {
+            if const_idx < num_consts {
+                bind_var(
+                    &mut sub_env,
+                    sub_jaxpr.constvars[const_idx],
+                    in_tensor.clone(),
+                );
+                const_idx += 1;
+            } else if invar_idx < num_invars {
+                bind_var(&mut sub_env, sub_jaxpr.invars[invar_idx], in_tensor.clone());
+                invar_idx += 1;
+            }
+        }
+    }
+
+    // Execute sub-JAXPR graph
+    execute_jaxpr(&sub_jaxpr, &mut sub_env, acc);
+
+    // Retrieve sub-JAXPR outputs (outvars)
+    let mut out_tensors: OutTensors = SmallVec::with_capacity(sub_jaxpr.outvars.len());
+    for &out_var_id in &sub_jaxpr.outvars {
+        out_tensors.push(sub_env.fetch_input(out_var_id));
+    }
+
+    out_tensors
+}
+
+/// Fallback evaluation when a subgraph cannot be parsed.
+pub fn fallback_pass_through(
+    in_tensors: &[TensorNode],
+    acc: &mut CouplingAccumulator,
+) -> OutTensors {
+    if in_tensors.is_empty() {
+        smallvec::smallvec![TensorNode::scalar_empty()]
+    } else {
+        for tensor in in_tensors {
+            for node in &tensor.elements {
+                if !node.d1.is_empty() {
+                    acc.record_self_interactions(&node.d1);
+                }
+            }
+        }
+        smallvec::smallvec![in_tensors[0].clone()]
+    }
+}
+
 // =============================================================================
 // Helper Functions
 // =============================================================================
 
+/// Extracts nested JAXPR from equation parameters (supports "jaxpr" or "subjaxpr").
+pub fn extract_sub_jaxpr(params: &Value) -> Result<Jaxpr, String> {
+    let val = params
+        .get("jaxpr")
+        .or_else(|| params.get("subjaxpr"))
+        .ok_or_else(|| "Missing 'jaxpr' or 'subjaxpr' parameter".to_string())?;
+    parse_sub_jaxpr(val)
+}
+
 /// Helper to parse nested JAXPR from JSON.
-fn parse_sub_jaxpr(val: &Value) -> Result<Jaxpr, String> {
+pub fn parse_sub_jaxpr(val: &Value) -> Result<Jaxpr, String> {
     if let Ok(jaxpr) = serde_json::from_value::<Jaxpr>(val.clone()) {
         Ok(jaxpr)
     } else if let Some(inner) = val.get("jaxpr") {
@@ -125,6 +252,42 @@ fn parse_sub_jaxpr(val: &Value) -> Result<Jaxpr, String> {
     } else {
         Err("Missing 'jaxpr' key in parameter".to_string())
     }
+}
+
+/// Creates an isolated environment for a sub-JAXPR, initializing constvars.
+pub fn create_sub_env(sub_jaxpr: &Jaxpr) -> Environment {
+    println!(
+        "Creating subgraph environment: constvars={:?}, invars={:?}, outvars={:?}",
+        sub_jaxpr.constvars, sub_jaxpr.invars, sub_jaxpr.outvars
+    );
+    let mut sub_env = Environment::from_jaxpr(sub_jaxpr);
+
+    // Initialize invars with empty dependencies (for parameters and carry)
+    for in_var_id in &sub_jaxpr.invars {
+        let shape = &sub_jaxpr.var_shapes[in_var_id];
+        let len: usize = if shape.is_empty() {
+            1
+        } else {
+            shape.iter().product()
+        };
+        let elements = vec![DependencyNode::empty(); len];
+        sub_env.insert(*in_var_id, TensorNode::new(elements, shape.clone()));
+    }
+
+    // Initialize constvars with empty dependencies
+    for const_var_id in &sub_jaxpr.constvars {
+        let shape = sub_jaxpr.var_shapes.get(const_var_id);
+        let shape_vec = shape.cloned().unwrap_or_default();
+        let len: usize = if shape_vec.is_empty() {
+            1
+        } else {
+            shape_vec.iter().product()
+        };
+        let elements = vec![crate::tracer::sets::DependencyNode::empty(); len];
+        sub_env.insert(*const_var_id, TensorNode::new(elements, shape_vec));
+    }
+
+    sub_env
 }
 
 /// Slices a TensorNode along lead dimension index k.
@@ -173,4 +336,100 @@ fn stack_lead_dim(slices: &[TensorNode], length: usize) -> TensorNode {
     }
 
     TensorNode::new(total_elements, out_shape)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tracer::sets::DependencyNode;
+
+    #[test]
+    fn test_eval_subgraph_jit_mul() {
+        let sub_jaxpr_json = serde_json::json!({
+            "constvars": [],
+            "invars": [0, 1],
+            "outvars": [2],
+            "num_total_vars": 3,
+            "var_shapes": {
+                "0": [2],
+                "1": [2],
+                "2": [2]
+            },
+            "eqns": [
+                {
+                    "primitive": "mul",
+                    "invars": [
+                        {"type": "Var", "value": 0},
+                        {"type": "Var", "value": 1}
+                    ],
+                    "outvars": [2],
+                    "params": {}
+                }
+            ]
+        });
+
+        let params = serde_json::json!({
+            "jaxpr": sub_jaxpr_json
+        });
+
+        let in0 = TensorNode::new(
+            vec![DependencyNode::singleton(0), DependencyNode::singleton(1)],
+            vec![2],
+        );
+        let in1 = TensorNode::new(
+            vec![DependencyNode::singleton(2), DependencyNode::singleton(3)],
+            vec![2],
+        );
+
+        let mut acc = CouplingAccumulator::new();
+        let outputs = eval_subgraph(&[in0, in1], &params, &mut acc);
+
+        assert_eq!(outputs.len(), 1);
+        assert_eq!(outputs[0].shape, vec![2]);
+
+        // Verify non-linear coupling recorded
+        let (rows, _cols) = acc.finalize(false);
+        assert!(!rows.is_empty());
+    }
+
+    #[test]
+    fn test_eval_subgraph_constvars_and_invars_offset() {
+        // Sub-JAXPR has constvars: [0] (shape [1, 4]) and invars: [1] (shape [3, 4])
+        let sub_jaxpr_json = serde_json::json!({
+            "constvars": [0],
+            "invars": [1],
+            "outvars": [2],
+            "num_total_vars": 3,
+            "var_shapes": {
+                "0": [1, 4],
+                "1": [3, 4],
+                "2": [3, 4]
+            },
+            "eqns": [
+                {
+                    "primitive": "add",
+                    "invars": [
+                        {"type": "Var", "value": 0},
+                        {"type": "Var", "value": 1}
+                    ],
+                    "outvars": [2],
+                    "params": {}
+                }
+            ]
+        });
+
+        let params = serde_json::json!({
+            "jaxpr": sub_jaxpr_json
+        });
+
+        // Outer equation passes 2 tensors: [const_tensor (shape 1,4), invar_tensor (shape 3,4)]
+        let const_tensor = TensorNode::new(vec![DependencyNode::empty(); 4], vec![1, 4]);
+        let invar_tensor = TensorNode::new(vec![DependencyNode::singleton(0); 12], vec![3, 4]);
+
+        let mut acc = CouplingAccumulator::new();
+        let outputs = eval_subgraph(&[const_tensor, invar_tensor], &params, &mut acc);
+
+        assert_eq!(outputs.len(), 1);
+        assert_eq!(outputs[0].shape, vec![3, 4]);
+    }
 }
