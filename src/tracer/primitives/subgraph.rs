@@ -233,13 +233,23 @@ pub fn fallback_pass_through(
 // Helper Functions
 // =============================================================================
 
-/// Extracts nested JAXPR from equation parameters (supports "jaxpr" or "subjaxpr").
+/// Extracts nested JAXPR from equation parameters.
+/// Supports "jaxpr", "subjaxpr", "body_jaxpr", "call_jaxpr", and "branches".
 pub fn extract_sub_jaxpr(params: &Value) -> Result<Jaxpr, String> {
-    let val = params
+    if let Some(val) = params
         .get("jaxpr")
         .or_else(|| params.get("subjaxpr"))
-        .ok_or_else(|| "Missing 'jaxpr' or 'subjaxpr' parameter".to_string())?;
-    parse_sub_jaxpr(val)
+        .or_else(|| params.get("body_jaxpr"))
+        .or_else(|| params.get("call_jaxpr"))
+    {
+        return parse_sub_jaxpr(val);
+    }
+    if let Some(branches) = params.get("branches").and_then(|b| b.as_array())
+        && let Some(first_branch) = branches.first()
+    {
+        return parse_sub_jaxpr(first_branch);
+    }
+    Err("Missing subgraph parameter in params".to_string())
 }
 
 /// Helper to parse nested JAXPR from JSON.

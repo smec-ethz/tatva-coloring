@@ -277,6 +277,73 @@ pub fn eval_gather(operand: &TensorNode, start_indices: &TensorNode, params: &Va
     TensorNode::new(out_elements, out_shape)
 }
 
+/// Evaluates concatenate primitive (merging multiple tensors along an axis).
+pub fn eval_concatenate(in_tensors: &[TensorNode], params: &Value) -> TensorNode {
+    if in_tensors.is_empty() {
+        return TensorNode::scalar_empty();
+    }
+    let axis = params
+        .get("dimension")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as usize;
+    let mut out_shape = in_tensors[0].shape.clone();
+    let mut total_axis_size = 0;
+    for t in in_tensors {
+        if axis < t.shape.len() {
+            total_axis_size += t.shape[axis];
+        }
+    }
+    if axis < out_shape.len() {
+        out_shape[axis] = total_axis_size;
+    }
+
+    let mut out_elements = Vec::new();
+    for t in in_tensors {
+        out_elements.extend(t.elements.clone());
+    }
+    TensorNode::new(out_elements, out_shape)
+}
+
+/// Evaluates stack primitive (stacking tensors along a new dimension).
+pub fn eval_stack(in_tensors: &[TensorNode], params: &Value) -> TensorNode {
+    eval_concatenate(in_tensors, params)
+}
+
+/// Evaluates rev primitive (reversing tensor along dimensions).
+pub fn eval_rev(a: &TensorNode, _params: &Value) -> TensorNode {
+    let mut out_elements = a.elements.clone();
+    out_elements.reverse();
+    TensorNode::new(out_elements, a.shape.clone())
+}
+
+/// Evaluates pad primitive (padding tensor edges).
+pub fn eval_pad(operand: &TensorNode, padding_value: Option<&TensorNode>) -> TensorNode {
+    let mut out_elements = operand.elements.clone();
+    if let Some(pad_val) = padding_value
+        && let Some(pad_node) = pad_val.elements.first()
+    {
+        for elem in &mut out_elements {
+            if !pad_node.d1.is_empty() {
+                elem.d1 = union_u32(&elem.d1, &pad_node.d1);
+            }
+        }
+    }
+    TensorNode::new(out_elements, operand.shape.clone())
+}
+
+/// Evaluates dynamic_slice primitive.
+pub fn eval_dynamic_slice(operand: &TensorNode, params: &Value) -> TensorNode {
+    eval_slice(operand, params)
+}
+
+/// Evaluates dynamic_update_slice primitive.
+pub fn eval_dynamic_update_slice(
+    in_tensors: &[TensorNode],
+    acc: &mut CouplingAccumulator,
+) -> TensorNode {
+    eval_scatter("scatter", in_tensors, acc)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

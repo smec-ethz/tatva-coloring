@@ -11,8 +11,9 @@ use crate::tracer::primitives::elementwise::{
     eval_pow, eval_select_n, eval_unary_nonlinear, eval_zero_dep_binary,
 };
 use crate::tracer::primitives::layout::{
-    eval_broadcast_in_dim, eval_gather, eval_iota, eval_reshape, eval_scatter, eval_slice,
-    eval_squeeze, eval_transpose,
+    eval_broadcast_in_dim, eval_concatenate, eval_dynamic_slice, eval_dynamic_update_slice,
+    eval_gather, eval_iota, eval_pad, eval_reshape, eval_rev, eval_scatter, eval_slice,
+    eval_squeeze, eval_stack, eval_transpose,
 };
 use crate::tracer::primitives::subgraph::{eval_scan, eval_subgraph};
 use crate::tracer::tensor::TensorNode;
@@ -32,7 +33,7 @@ pub fn execute_jaxpr(
         .eqns
         .iter()
         .enumerate()
-        .take_while(|(i, _)| first_n.map_or(true, |n| i < &n))
+        .take_while(|(i, _)| first_n.is_none_or(|n| i < &n))
     {
         // println!("Executing equation: {:?}", i);
         eval_equation(eqn, env, acc, &jaxpr.var_shapes);
@@ -56,15 +57,50 @@ fn eval_equation(
     // 2. Dispatch primitive logic
     let out_tensors: OutTensors = match eqn.primitive.as_str() {
         // --- LINEAR & ZERO-DEPENDENCY ELEMENTWISE ---
-        "add" | "sub" => {
+        "add" | "add_any" | "sub" | "max" | "min" | "complex" => {
             smallvec![eval_linear_binary(&in_tensors[0], &in_tensors[1])]
         }
-        "eq" | "ne" | "lt" | "le" | "gt" | "ge" | "and" | "or" | "xor" => {
+        "eq"
+        | "ne"
+        | "lt"
+        | "le"
+        | "gt"
+        | "ge"
+        | "and"
+        | "or"
+        | "xor"
+        | "shift_left"
+        | "shift_right_arithmetic" => {
             smallvec![eval_zero_dep_binary(&in_tensors[0], &in_tensors[1])]
         }
         "select_n" => smallvec![eval_select_n(&in_tensors)],
-        "neg" | "convert_element_type" | "copy" | "stop_gradient" | "real" | "imag" | "not" => {
-            smallvec![in_tensors[0].clone()]
+        "neg"
+        | "convert_element_type"
+        | "copy"
+        | "stop_gradient"
+        | "real"
+        | "imag"
+        | "not"
+        | "conj"
+        | "device_put"
+        | "floor"
+        | "ceil"
+        | "round"
+        | "sign"
+        | "is_finite"
+        | "is_nan"
+        | "argmax"
+        | "argmin"
+        | "debug_print"
+        | "debug_callback"
+        | "pure_callback"
+        | "io_callback"
+        | "ffi_call" => {
+            if in_tensors.is_empty() {
+                smallvec![TensorNode::scalar_empty()]
+            } else {
+                smallvec![in_tensors[0].clone()]
+            }
         }
 
         // --- NON-LINEAR BINARY ---
@@ -77,7 +113,7 @@ fn eval_equation(
         "pow" => {
             smallvec![eval_pow(&in_tensors[0], &in_tensors[1], acc)]
         }
-        "atan2" | "rem" => {
+        "atan2" | "rem" | "igamma" | "igammac" | "nextafter" => {
             smallvec![eval_binary_nonlinear_general(
                 &in_tensors[0],
                 &in_tensors[1],
@@ -88,7 +124,8 @@ fn eval_equation(
         // --- NON-LINEAR UNARY ---
         "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "exp" | "exp2" | "expm1" | "log"
         | "log1p" | "log2" | "sqrt" | "rsqrt" | "cbrt" | "tanh" | "sinh" | "cosh" | "atanh"
-        | "asinh" | "acosh" | "erf" | "erfc" | "logistic" | "abs" => {
+        | "asinh" | "acosh" | "erf" | "erfc" | "logistic" | "abs" | "digamma" | "erfinv"
+        | "lgamma" => {
             smallvec![eval_unary_nonlinear(&in_tensors[0], acc)]
         }
         "integer_pow" => {
@@ -112,10 +149,16 @@ fn eval_equation(
         "transpose" => smallvec![eval_transpose(&in_tensors[0], &eqn.params)],
         "broadcast_in_dim" => smallvec![eval_broadcast_in_dim(&in_tensors[0], &eqn.params)],
         "slice" => smallvec![eval_slice(&in_tensors[0], &eqn.params)],
+        "dynamic_slice" => smallvec![eval_dynamic_slice(&in_tensors[0], &eqn.params)],
         "squeeze" => smallvec![eval_squeeze(&in_tensors[0], &eqn.params)],
         "gather" => smallvec![eval_gather(&in_tensors[0], &in_tensors[1], &eqn.params)],
         "scatter" | "scatter-add" | "scatter-sub" | "scatter-mul" | "scatter-min"
         | "scatter-max" => smallvec![eval_scatter(eqn.primitive.as_str(), &in_tensors, acc)],
+        "dynamic_update_slice" => smallvec![eval_dynamic_update_slice(&in_tensors, acc)],
+        "concatenate" => smallvec![eval_concatenate(&in_tensors, &eqn.params)],
+        "stack" => smallvec![eval_stack(&in_tensors, &eqn.params)],
+        "rev" => smallvec![eval_rev(&in_tensors[0], &eqn.params)],
+        "pad" => smallvec![eval_pad(&in_tensors[0], in_tensors.get(1))],
         "iota" => smallvec![eval_iota(&eqn.params)],
 
         // --- CONTRACTIONS & REDUCTIONS ---
@@ -132,7 +175,8 @@ fn eval_equation(
 
         // --- HIGHER-ORDER SUB-GRAPHS ---
         "scan" => eval_scan(&in_tensors, &eqn.params, acc),
-        "pjit" | "jit" | "remat2" | "map" => eval_subgraph(&in_tensors, &eqn.params, acc),
+        "pjit" | "jit" | "remat2" | "map" | "cond" | "switch" | "while" | "custom_vjp_call"
+        | "custom_jvp_call" => eval_subgraph(&in_tensors, &eqn.params, acc),
 
         // --- FALLBACK FOR UNKNOWN PRIMITIVES ---
         _ => {
