@@ -68,11 +68,13 @@ pub fn parse_and_print_jaxpr(json_str: &str) -> PyResult<()> {
 /// Returns:
 /// - `(rows, cols)` tuple of `u32` vectors containing the non-zero Hessian pair coordinates.
 #[pyfunction]
-#[pyo3(signature = (json_str, full_symmetric=true))]
+#[pyo3(signature = (json_str, full_symmetric=true, first_n=None))]
 pub fn trace_hessian_sparsity(
+    py: Python<'_>,
     json_str: &str,
     full_symmetric: bool,
-) -> PyResult<(Vec<u32>, Vec<u32>)> {
+    first_n: Option<usize>,
+) -> PyResult<(Py<PyArray1<u32>>, Py<PyArray1<u32>>)> {
     // 1. Deserialize the JSON string into the Rust Jaxpr AST
     let jaxpr: Jaxpr = serde_json::from_str(json_str)
         .map_err(|err| PyValueError::new_err(format!("Failed to parse JAXPR JSON: {err}")))?;
@@ -87,12 +89,15 @@ pub fn trace_hessian_sparsity(
     let mut acc = CouplingAccumulator::new();
 
     // 5. Execute the JAXPR graph top-to-bottom
-    execute_jaxpr(&jaxpr, &mut env, &mut acc);
+    execute_jaxpr(&jaxpr, &mut env, &mut acc, first_n);
 
     // 6. Deduplicate accumulated non-zero pairs and export coordinate vectors
     let (rows, cols) = acc.finalize(full_symmetric);
 
-    Ok((rows, cols))
+    let rows_arr = PyArray1::from_vec(py, rows).into();
+    let cols_arr = PyArray1::from_vec(py, cols).into();
+
+    Ok((rows_arr, cols_arr))
 }
 
 /// Python module definition.

@@ -155,11 +155,17 @@ fn calculate_fingerprint_1(u: &[u32]) -> u64 {
 }
 
 /// Calculates a fast 64-bit hash fingerprint for two slices of u32 DOFs.
+/// Sorts slices by comparison so (u, v) and (v, u) yield identical fingerprints.
 #[inline]
 fn calculate_fingerprint_2(u: &[u32], v: &[u32]) -> u64 {
     let mut hasher = ahash::AHasher::default();
-    u.hash(&mut hasher);
-    v.hash(&mut hasher);
+    if u <= v {
+        u.hash(&mut hasher);
+        v.hash(&mut hasher);
+    } else {
+        v.hash(&mut hasher);
+        u.hash(&mut hasher);
+    }
     hasher.finish()
 }
 

@@ -48,7 +48,20 @@ pub fn eval_dense_linalg(
     out_tensors
 }
 
-/// Evaluates axis reductions (reduce_sum, reduce_max, reduce_min, reduce_and, reduce_or, reduce_prod, reduce_xor)
+/// Evaluates discrete boolean reductions (reduce_and, reduce_or) with zero continuous dependencies.
+pub fn eval_reduce_zero_dep(a: &TensorNode, params: &Value) -> TensorNode {
+    let axes = parse_axes(&params["axes"], a.ndim());
+    let kept_axes: Vec<usize> = (0..a.ndim()).filter(|axis| !axes.contains(axis)).collect();
+    let out_shape: Vec<usize> = kept_axes.iter().map(|&d| a.shape[d]).collect();
+    let total_out_len: usize = if out_shape.is_empty() {
+        1
+    } else {
+        out_shape.iter().product()
+    };
+    TensorNode::new(vec![DependencyNode::empty(); total_out_len], out_shape)
+}
+
+/// Evaluates axis reductions (reduce_sum, reduce_max, reduce_min, reduce_prod, reduce_xor)
 /// by unioning dependency sets along reduced axes.
 pub fn eval_reduce(a: &TensorNode, params: &Value) -> TensorNode {
     let axes = parse_axes(&params["axes"], a.ndim());

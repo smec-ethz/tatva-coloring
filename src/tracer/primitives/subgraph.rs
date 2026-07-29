@@ -64,7 +64,7 @@ pub fn eval_scan(
         }
 
         // Execute step k of sub-JAXPR
-        execute_jaxpr(&sub_jaxpr, &mut sub_env, acc);
+        execute_jaxpr(&sub_jaxpr, &mut sub_env, acc, None);
 
         // Retrieve sub-JAXPR outputs (outvars)
         let mut outvar_idx = 0;
@@ -128,13 +128,13 @@ pub fn eval_subgraph(
     let num_invars = sub_jaxpr.invars.len();
     let total_expected = num_consts + num_invars;
     let num_inputs = in_tensors.len();
-    println!(
-        "Evaluating subgraph: constvars={}, invars={}, outvars={}, inputs={}",
-        num_consts,
-        num_invars,
-        sub_jaxpr.outvars.len(),
-        num_inputs
-    );
+    // println!(
+    //     "Evaluating subgraph: constvars={}, invars={}, outvars={}, inputs={}",
+    //     num_consts,
+    //     num_invars,
+    //     sub_jaxpr.outvars.len(),
+    //     num_inputs
+    // );
 
     let bind_var = |sub_env: &mut Environment, var_id: usize, tensor: TensorNode| {
         let expected_shape = sub_jaxpr.var_shapes.get(&var_id);
@@ -199,7 +199,7 @@ pub fn eval_subgraph(
     }
 
     // Execute sub-JAXPR graph
-    execute_jaxpr(&sub_jaxpr, &mut sub_env, acc);
+    execute_jaxpr(&sub_jaxpr, &mut sub_env, acc, None);
 
     // Retrieve sub-JAXPR outputs (outvars)
     let mut out_tensors: OutTensors = SmallVec::with_capacity(sub_jaxpr.outvars.len());
@@ -256,10 +256,10 @@ pub fn parse_sub_jaxpr(val: &Value) -> Result<Jaxpr, String> {
 
 /// Creates an isolated environment for a sub-JAXPR, initializing constvars.
 pub fn create_sub_env(sub_jaxpr: &Jaxpr) -> Environment {
-    println!(
-        "Creating subgraph environment: constvars={:?}, invars={:?}, outvars={:?}",
-        sub_jaxpr.constvars, sub_jaxpr.invars, sub_jaxpr.outvars
-    );
+    // println!(
+    //     "Creating subgraph environment: constvars={:?}, invars={:?}, outvars={:?}",
+    //     sub_jaxpr.constvars, sub_jaxpr.invars, sub_jaxpr.outvars
+    // );
     let mut sub_env = Environment::from_jaxpr(sub_jaxpr);
 
     // Initialize invars with empty dependencies (for parameters and carry)

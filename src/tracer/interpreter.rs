@@ -4,7 +4,7 @@ use crate::tracer::accumulator::CouplingAccumulator;
 use crate::tracer::env::Environment;
 use crate::tracer::jaxpr::{Jaxpr, JaxprEqn, VarShapes};
 use crate::tracer::primitives::contractions::{
-    eval_dense_linalg, eval_dot_general, eval_reduce_sum,
+    eval_dense_linalg, eval_dot_general, eval_reduce_sum, eval_reduce_zero_dep,
 };
 use crate::tracer::primitives::elementwise::{
     eval_binary_nonlinear_general, eval_div, eval_integer_pow, eval_linear_binary, eval_mul,
@@ -22,9 +22,19 @@ use crate::tracer::tensor::TensorNode;
 pub type OutTensors = SmallVec<[TensorNode; 1]>;
 
 /// Main entry point: Executes a JAXPR computational graph top-to-bottom.
-pub fn execute_jaxpr(jaxpr: &Jaxpr, env: &mut Environment, acc: &mut CouplingAccumulator) {
-    for (i, eqn) in jaxpr.eqns.iter().enumerate() {
-        println!("Executing equation: {:?}", i);
+pub fn execute_jaxpr(
+    jaxpr: &Jaxpr,
+    env: &mut Environment,
+    acc: &mut CouplingAccumulator,
+    first_n: Option<usize>,
+) {
+    for (_i, eqn) in jaxpr
+        .eqns
+        .iter()
+        .enumerate()
+        .take_while(|(i, _)| first_n.map_or(true, |n| i < &n))
+    {
+        // println!("Executing equation: {:?}", i);
         eval_equation(eqn, env, acc, &jaxpr.var_shapes);
     }
 }
@@ -104,12 +114,15 @@ fn eval_equation(
         "slice" => smallvec![eval_slice(&in_tensors[0], &eqn.params)],
         "squeeze" => smallvec![eval_squeeze(&in_tensors[0], &eqn.params)],
         "gather" => smallvec![eval_gather(&in_tensors[0], &in_tensors[1], &eqn.params)],
-        "scatter" => smallvec![eval_scatter(&in_tensors)],
+        "scatter" | "scatter-add" | "scatter-sub" | "scatter-mul" | "scatter-min"
+        | "scatter-max" => smallvec![eval_scatter(eqn.primitive.as_str(), &in_tensors, acc)],
         "iota" => smallvec![eval_iota(&eqn.params)],
 
         // --- CONTRACTIONS & REDUCTIONS ---
-        "reduce_sum" | "reduce_max" | "reduce_min" | "reduce_and" | "reduce_or" | "reduce_prod"
-        | "reduce_xor" => smallvec![eval_reduce_sum(&in_tensors[0], &eqn.params)],
+        "reduce_and" | "reduce_or" => smallvec![eval_reduce_zero_dep(&in_tensors[0], &eqn.params)],
+        "reduce_sum" | "reduce_max" | "reduce_min" | "reduce_prod" | "reduce_xor" => {
+            smallvec![eval_reduce_sum(&in_tensors[0], &eqn.params)]
+        }
         "dot_general" => smallvec![eval_dot_general(
             &in_tensors[0],
             &in_tensors[1],
@@ -138,18 +151,18 @@ fn eval_equation(
         }
     };
 
-    println!(
-        "Equation done: primitive = {}, invars = {:?}, outvars = {:?}",
-        eqn.primitive,
-        in_tensors
-            .iter()
-            .map(|i| i.shape.clone())
-            .collect::<Vec<_>>(),
-        out_tensors
-            .iter()
-            .map(|o| o.shape.clone())
-            .collect::<Vec<_>>()
-    );
+    // println!(
+    //     "Equation done: primitive = {}, invars = {:?}, outvars = {:?}",
+    //     eqn.primitive,
+    //     in_tensors
+    //         .iter()
+    //         .map(|i| i.shape.clone())
+    //         .collect::<Vec<_>>(),
+    //     out_tensors
+    //         .iter()
+    //         .map(|o| o.shape.clone())
+    //         .collect::<Vec<_>>()
+    // );
 
     // 3. Store output tensors into environment
     for (&var_id, out_tensor) in eqn.outvars.iter().zip(out_tensors) {

@@ -1,5 +1,6 @@
 use serde_json::Value;
 
+use crate::tracer::accumulator::CouplingAccumulator;
 use crate::tracer::primitives::parse_usize_array;
 use crate::tracer::sets::{D1Set, DependencyNode, union_u32};
 use crate::tracer::tensor::{TensorNode, compute_strides, flat_to_multi_idx, multi_to_flat_idx};
@@ -79,8 +80,12 @@ pub fn eval_iota(params: &Value) -> TensorNode {
     TensorNode::new(elements, shape)
 }
 
-/// Evaluates scatter primitive (writing/updating target operand with updates).
-pub fn eval_scatter(in_tensors: &[TensorNode]) -> TensorNode {
+/// Evaluates scatter primitives ("scatter", "scatter-add", "scatter-sub", "scatter-mul", "scatter-min", "scatter-max").
+pub fn eval_scatter(
+    primitive: &str,
+    in_tensors: &[TensorNode],
+    acc: &mut CouplingAccumulator,
+) -> TensorNode {
     if in_tensors.is_empty() {
         return TensorNode::scalar_empty();
     }
@@ -89,17 +94,49 @@ pub fn eval_scatter(in_tensors: &[TensorNode]) -> TensorNode {
         return operand.clone();
     }
     let updates = &in_tensors[2];
+    let is_nonlinear = primitive == "scatter-mul";
+
+    // Union of all update element dependencies (global u_vals)
+    let mut u_vals_d1 = D1Set::new();
+    for node in &updates.elements {
+        if !node.d1.is_empty() {
+            u_vals_d1 = union_u32(&u_vals_d1, &node.d1);
+        }
+    }
 
     let mut out = operand.clone();
-    for (i, elem) in out.elements.iter_mut().enumerate() {
-        if i < updates.elements.len() {
-            elem.d1 = union_u32(&elem.d1, &updates.elements[i].d1);
-        } else {
-            for update_node in &updates.elements {
-                elem.d1 = union_u32(&elem.d1, &update_node.d1);
+
+    if updates.len() == operand.len() {
+        // Precise element-wise 1-to-1 scatter routing
+        for (i, elem) in out.elements.iter_mut().enumerate() {
+            let update_d1 = &updates.elements[i].d1;
+            if !update_d1.is_empty() {
+                if is_nonlinear && !elem.d1.is_empty() {
+                    acc.record_cross_interactions(&elem.d1, update_d1);
+                }
+                elem.d1 = union_u32(&elem.d1, update_d1);
+            }
+        }
+    } else {
+        // Broadcast scatter routing
+        for (i, elem) in out.elements.iter_mut().enumerate() {
+            if i < updates.len() {
+                let update_d1 = &updates.elements[i].d1;
+                if !update_d1.is_empty() {
+                    if is_nonlinear && !elem.d1.is_empty() {
+                        acc.record_cross_interactions(&elem.d1, update_d1);
+                    }
+                    elem.d1 = union_u32(&elem.d1, update_d1);
+                }
+            } else if !u_vals_d1.is_empty() {
+                if is_nonlinear && !elem.d1.is_empty() {
+                    acc.record_cross_interactions(&elem.d1, &u_vals_d1);
+                }
+                elem.d1 = union_u32(&elem.d1, &u_vals_d1);
             }
         }
     }
+
     out
 }
 
@@ -193,14 +230,9 @@ pub fn eval_gather(operand: &TensorNode, start_indices: &TensorNode, params: &Va
         })
         .collect();
 
-    let candidate_counts: Vec<usize> = candidate_ranges.iter().map(|r| r.len()).collect();
-    let total_candidates: usize = candidate_counts.iter().product();
-    let candidate_strides = compute_strides(&candidate_counts);
-
     let mut out_elements = Vec::with_capacity(total_out_len);
     let mut out_multi = vec![0; out_rank];
     let mut slice_offsets = vec![0; r_op];
-    let mut candidate_multi = vec![0; r_op];
     let mut op_multi = vec![0; r_op];
 
     // 5. Gather dependencies for each output element
@@ -219,20 +251,25 @@ pub fn eval_gather(operand: &TensorNode, start_indices: &TensorNode, params: &Va
             }
         }
 
-        let mut d1_accumulated = D1Set::new();
+        // Identify batch dimensions in output shape (dimensions not in offset_dims)
+        let batch_dims: Vec<usize> = (0..out_rank).filter(|d| !offset_dims.contains(d)).collect();
 
-        // Union dependency sets across all candidate starting index positions
-        for c_flat in 0..total_candidates {
-            flat_to_multi_idx(c_flat, &candidate_strides, &mut candidate_multi);
-
-            for d in 0..r_op {
-                let start_idx = candidate_ranges[d][candidate_multi[d]];
-                op_multi[d] = start_idx + slice_offsets[d];
+        for d in 0..r_op {
+            if let Some(pos) = start_index_map.iter().position(|&sd| sd == d) {
+                if pos < batch_dims.len() {
+                    let d_out = batch_dims[pos];
+                    let c_idx = out_multi[d_out] % candidate_ranges[d].len();
+                    op_multi[d] = candidate_ranges[d][c_idx] + slice_offsets[d];
+                } else {
+                    op_multi[d] = candidate_ranges[d][0] + slice_offsets[d];
+                }
+            } else {
+                op_multi[d] = slice_offsets[d];
             }
-
-            let op_flat = multi_to_flat_idx(&op_multi, &op_strides);
-            d1_accumulated = union_u32(&d1_accumulated, &operand.elements[op_flat].d1);
         }
+
+        let op_flat = multi_to_flat_idx(&op_multi, &op_strides);
+        let d1_accumulated = operand.elements[op_flat].d1.clone();
 
         out_elements.push(DependencyNode { d1: d1_accumulated });
     }
@@ -277,11 +314,12 @@ mod tests {
         // Output shape should be [2, 2]
         assert_eq!(gathered.shape, vec![2, 2]);
 
-        // Out[0, 0] should depend on column 0 across all candidate rows -> {0, 2, 4}
-        assert_eq!(gathered.elements[0].d1.as_slice(), &[0, 2, 4]);
-
-        // Out[0, 1] should depend on column 1 across all candidate rows -> {1, 3, 5}
-        assert_eq!(gathered.elements[1].d1.as_slice(), &[1, 3, 5]);
+        // Out[0, 0] depends on row 0 col 0 -> [0]
+        assert_eq!(gathered.elements[0].d1.as_slice(), &[0]);
+        // Out[0, 1] depends on row 0 col 1 -> [1]
+        assert_eq!(gathered.elements[1].d1.as_slice(), &[1]);
+        // Out[1, 0] depends on row 1 col 0 -> [2]
+        assert_eq!(gathered.elements[2].d1.as_slice(), &[2]);
     }
 
     #[test]
@@ -299,5 +337,23 @@ mod tests {
         let sliced = eval_slice(&operand, &params);
         assert_eq!(sliced.shape, vec![2, 2]);
         assert_eq!(sliced.elements.len(), 4);
+    }
+
+    #[test]
+    fn test_eval_scatter_mul_nonlinear() {
+        let op_node = DependencyNode::singleton(0);
+        let up_node = DependencyNode::singleton(1);
+
+        let operand = TensorNode::new(vec![op_node], vec![1]);
+        let indices = TensorNode::new(vec![DependencyNode::empty()], vec![1]);
+        let updates = TensorNode::new(vec![up_node], vec![1]);
+
+        let mut acc = CouplingAccumulator::new();
+        let out = eval_scatter("scatter-mul", &[operand, indices, updates], &mut acc);
+
+        assert_eq!(out.elements[0].d1.as_slice(), &[0, 1]);
+        let (rows, cols) = acc.finalize(false);
+        assert_eq!(rows, vec![0]);
+        assert_eq!(cols, vec![1]);
     }
 }
