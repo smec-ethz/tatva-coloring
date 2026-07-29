@@ -98,22 +98,19 @@ pub fn eval_scatter(
     let is_nonlinear = primitive == "scatter-mul";
 
     let mut out = operand.clone();
+    let n_tgt = out.elements.len();
+    let n_updates = updates.elements.len();
 
-    // Union of all update element dependencies (global u_vals)
-    let mut u_vals_d1 = D1Set::new();
-    for node in &updates.elements {
-        if !node.d1.is_empty() {
-            u_vals_d1 = union_u32(&u_vals_d1, &node.d1);
-        }
+    if n_tgt == 0 || n_updates == 0 {
+        return out;
     }
 
     if let Some(idx_arr) = indices_val {
         if let Some(idx_slice) = idx_arr.as_slice() {
-            let n_tgt = out.elements.len();
-            let n_updates = updates.elements.len();
+            let n_idx = idx_slice.len();
 
-            if idx_slice.len() == n_updates {
-                // Vectorized precise element-wise scatter routing!
+            if n_idx > 0 && n_idx == n_updates {
+                // Precise 1-to-1 element scatter routing
                 for (i, &raw_idx) in idx_slice.iter().enumerate() {
                     let tgt_idx = raw_idx as usize;
                     if tgt_idx < n_tgt {
@@ -128,20 +125,46 @@ pub fn eval_scatter(
                     }
                 }
                 return out;
-            } else {
-                // Vectorized broadcast scatter routing!
-                if !u_vals_d1.is_empty() {
-                    for &raw_idx in idx_slice {
-                        let tgt_idx = raw_idx as usize;
-                        if tgt_idx < n_tgt {
+            } else if n_idx > 0 && n_updates % n_idx == 0 {
+                // Row-wise / slice-wise scatter routing: each index maps a block of `block_size` elements
+                let block_size = n_updates / n_idx;
+                for (k, &raw_idx) in idx_slice.iter().enumerate() {
+                    let tgt_row = raw_idx as usize;
+                    let tgt_base = tgt_row * block_size;
+                    let up_base = k * block_size;
+
+                    for b in 0..block_size {
+                        let up_idx = up_base + b;
+                        let tgt_idx = tgt_base + b;
+                        if tgt_idx < n_tgt && up_idx < n_updates {
+                            let update_d1 = &updates.elements[up_idx].d1;
+                            if !update_d1.is_empty() {
+                                if is_nonlinear && !out.elements[tgt_idx].d1.is_empty() {
+                                    acc.record_cross_interactions(
+                                        &out.elements[tgt_idx].d1,
+                                        update_d1,
+                                    );
+                                }
+                                out.elements[tgt_idx].d1 =
+                                    union_u32(&out.elements[tgt_idx].d1, update_d1);
+                            }
+                        }
+                    }
+                }
+                return out;
+            } else if n_idx > 0 {
+                // Sparse target index scatter without global broadcasting
+                for &raw_idx in idx_slice {
+                    let tgt_idx = raw_idx as usize;
+                    if tgt_idx < n_tgt {
+                        let up_idx = tgt_idx % n_updates;
+                        let update_d1 = &updates.elements[up_idx].d1;
+                        if !update_d1.is_empty() {
                             if is_nonlinear && !out.elements[tgt_idx].d1.is_empty() {
-                                acc.record_cross_interactions(
-                                    &out.elements[tgt_idx].d1,
-                                    &u_vals_d1,
-                                );
+                                acc.record_cross_interactions(&out.elements[tgt_idx].d1, update_d1);
                             }
                             out.elements[tgt_idx].d1 =
-                                union_u32(&out.elements[tgt_idx].d1, &u_vals_d1);
+                                union_u32(&out.elements[tgt_idx].d1, update_d1);
                         }
                     }
                 }
@@ -150,13 +173,27 @@ pub fn eval_scatter(
         }
     }
 
-    // Fallback when indices_val is untracked: broadcast u_vals_d1 to all target elements
-    if !u_vals_d1.is_empty() {
-        for elem in &mut out.elements {
-            if is_nonlinear && !elem.d1.is_empty() {
-                acc.record_cross_interactions(&elem.d1, &u_vals_d1);
+    // Safe fallback when indices_val is untracked
+    if n_updates == n_tgt {
+        for (i, elem) in out.elements.iter_mut().enumerate() {
+            let update_d1 = &updates.elements[i].d1;
+            if !update_d1.is_empty() {
+                if is_nonlinear && !elem.d1.is_empty() {
+                    acc.record_cross_interactions(&elem.d1, update_d1);
+                }
+                elem.d1 = union_u32(&elem.d1, update_d1);
             }
-            elem.d1 = union_u32(&elem.d1, &u_vals_d1);
+        }
+    } else {
+        let min_len = n_updates.min(n_tgt);
+        for i in 0..min_len {
+            let update_d1 = &updates.elements[i].d1;
+            if !update_d1.is_empty() {
+                if is_nonlinear && !out.elements[i].d1.is_empty() {
+                    acc.record_cross_interactions(&out.elements[i].d1, update_d1);
+                }
+                out.elements[i].d1 = union_u32(&out.elements[i].d1, update_d1);
+            }
         }
     }
 
@@ -327,15 +364,42 @@ pub fn eval_gather(
         return TensorNode::new(out_elements, out_shape);
     }
 
-    // Fallback when concrete indices are untracked: union all operand dependencies
-    let mut total_d1 = D1Set::new();
-    for node in &operand.elements {
-        if !node.d1.is_empty() {
-            total_d1 = union_u32(&total_d1, &node.d1);
-        }
+    // Safe fallback when concrete indices are untracked
+    if operand.elements.len() == total_out_len {
+        // 1-to-1 element alignment fallback
+        return TensorNode::new(operand.elements.clone(), out_shape);
     }
-    let total_node = DependencyNode { d1: total_d1 };
-    let out_elements = vec![total_node; total_out_len];
+
+    let slice_block_size: usize = slice_sizes.iter().product();
+    if slice_block_size > 0
+        && total_out_len % slice_block_size == 0
+        && operand.elements.len() % slice_block_size == 0
+    {
+        let n_blocks_op = operand.elements.len() / slice_block_size;
+        let mut block_unions = vec![D1Set::new(); slice_block_size];
+        for b in 0..slice_block_size {
+            for blk in 0..n_blocks_op {
+                let idx = blk * slice_block_size + b;
+                if idx < operand.elements.len() {
+                    block_unions[b] = union_u32(&block_unions[b], &operand.elements[idx].d1);
+                }
+            }
+        }
+        let mut out_elements = Vec::with_capacity(total_out_len);
+        for i in 0..total_out_len {
+            let b = i % slice_block_size;
+            out_elements.push(DependencyNode {
+                d1: block_unions[b].clone(),
+            });
+        }
+        return TensorNode::new(out_elements, out_shape);
+    }
+
+    let min_len = operand.elements.len().min(total_out_len);
+    let mut out_elements = vec![DependencyNode::empty(); total_out_len];
+    for i in 0..min_len {
+        out_elements[i] = operand.elements[i].clone();
+    }
     TensorNode::new(out_elements, out_shape)
 }
 

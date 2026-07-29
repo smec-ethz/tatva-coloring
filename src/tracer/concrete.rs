@@ -269,6 +269,143 @@ pub fn try_concrete_eval(
                 .collect();
             ArrayD::from_shape_vec(IxDyn(cases[0].shape()), res).ok()
         }
+        "gather" => {
+            if vals.len() < 2 {
+                return None;
+            }
+            eval_concrete_gather(vals[0], vals[1], params)
+        }
         _ => None,
     }
+}
+
+pub fn eval_concrete_gather(
+    operand: &ArrayD<f64>,
+    start_indices: &ArrayD<f64>,
+    params: &Value,
+) -> Option<ArrayD<f64>> {
+    let slice_sizes = parse_usize_array(&params["slice_sizes"]);
+    let dnums = &params["dimension_numbers"];
+    let (offset_dims, collapsed_slice_dims, start_index_map) = if dnums.is_array() {
+        let arr = dnums.as_array()?;
+        let offset = if !arr.is_empty() {
+            parse_usize_array(&arr[0])
+        } else {
+            Vec::new()
+        };
+        let collapsed = if arr.len() > 1 {
+            parse_usize_array(&arr[1])
+        } else {
+            Vec::new()
+        };
+        let start_map = if arr.len() > 2 {
+            parse_usize_array(&arr[2])
+        } else {
+            Vec::new()
+        };
+        (offset, collapsed, start_map)
+    } else {
+        (
+            parse_usize_array(&dnums["offset_dims"]),
+            parse_usize_array(&dnums["collapsed_slice_dims"]),
+            parse_usize_array(&dnums["start_index_map"]),
+        )
+    };
+
+    let r_op = operand.ndim();
+    let r_idx = start_indices.ndim();
+    let k = start_index_map.len();
+    let index_tuple_shape: &[usize] = if r_idx > 0 && k > 0 && start_indices.shape()[r_idx - 1] == k
+    {
+        &start_indices.shape()[..r_idx - 1]
+    } else {
+        start_indices.shape()
+    };
+
+    let uncollapsed_slice_dims: Vec<usize> = (0..r_op)
+        .filter(|d| !collapsed_slice_dims.contains(d))
+        .collect();
+
+    let out_rank = index_tuple_shape.len() + uncollapsed_slice_dims.len();
+    let mut out_shape = vec![0; out_rank];
+    let mut idx_tuple_iter = index_tuple_shape.iter().copied();
+
+    for d_out in 0..out_rank {
+        if let Some(offset_pos) = offset_dims.iter().position(|&od| od == d_out) {
+            let op_dim = uncollapsed_slice_dims[offset_pos];
+            out_shape[d_out] = slice_sizes[op_dim];
+        } else {
+            out_shape[d_out] = idx_tuple_iter.next().unwrap_or(1);
+        }
+    }
+
+    let total_out_len: usize = if out_shape.is_empty() {
+        1
+    } else {
+        out_shape.iter().product()
+    };
+    let out_strides = compute_strides(&out_shape);
+    let op_strides = compute_strides(operand.shape());
+    let idx_strides = compute_strides(start_indices.shape());
+    let batch_dims: Vec<usize> = (0..out_rank).filter(|d| !offset_dims.contains(d)).collect();
+
+    let idx_slice = start_indices.as_slice()?;
+    let op_slice = operand.as_slice()?;
+
+    let mut out_data = Vec::with_capacity(total_out_len);
+    let mut out_multi = vec![0; out_rank];
+    let mut slice_offsets = vec![0; r_op];
+    let mut op_multi = vec![0; r_op];
+    let mut idx_tuple_multi = vec![0; index_tuple_shape.len()];
+
+    for out_flat in 0..total_out_len {
+        flat_to_multi_idx(out_flat, &out_strides, &mut out_multi);
+
+        for d in 0..r_op {
+            if collapsed_slice_dims.contains(&d) {
+                slice_offsets[d] = 0;
+            } else if let Some(pos) = uncollapsed_slice_dims.iter().position(|&ud| ud == d) {
+                let od = offset_dims[pos];
+                slice_offsets[d] = out_multi[od];
+            } else {
+                slice_offsets[d] = 0;
+            }
+        }
+
+        for (i, &b_dim) in batch_dims.iter().enumerate() {
+            if i < idx_tuple_multi.len() {
+                idx_tuple_multi[i] = out_multi[b_dim];
+            }
+        }
+
+        for d in 0..r_op {
+            if let Some(pos) = start_index_map.iter().position(|&sd| sd == d) {
+                let idx_flat = if r_idx > 0 && k > 0 && start_indices.shape()[r_idx - 1] == k {
+                    let mut full_idx_multi = idx_tuple_multi.clone();
+                    full_idx_multi.push(pos);
+                    multi_to_flat_idx(&full_idx_multi, &idx_strides)
+                } else {
+                    multi_to_flat_idx(&idx_tuple_multi, &idx_strides)
+                };
+                let start_idx_val = if idx_flat < idx_slice.len() {
+                    idx_slice[idx_flat] as usize
+                } else {
+                    0
+                };
+                op_multi[d] = start_idx_val + slice_offsets[d];
+            } else {
+                op_multi[d] = slice_offsets[d];
+            }
+        }
+
+        let op_flat = multi_to_flat_idx(&op_multi, &op_strides);
+        let val = if op_flat < op_slice.len() {
+            op_slice[op_flat]
+        } else {
+            0.0
+        };
+        out_data.push(val);
+    }
+
+    ArrayD::from_shape_vec(IxDyn(&out_shape), out_data).ok()
 }

@@ -89,12 +89,23 @@ def export_jaxpr_to_dict(closed_jaxpr: jax_core.ClosedJaxpr) -> dict:
             }
         )
 
+    const_values = {}
+    if hasattr(closed_jaxpr, "consts") and closed_jaxpr.consts:
+        for v, c in zip(jaxpr.constvars, closed_jaxpr.consts):
+            vid = get_var_id(v)
+            c_arr = np.asarray(c)
+            const_values[vid] = {
+                "shape": [int(s) for s in c_arr.shape],
+                "data": [float(x) for x in c_arr.ravel()],
+            }
+
     return {
         "constvars": constvars,
         "invars": invars,
         "outvars": outvars,
         "eqns": eqns,
         "var_shapes": var_shapes,
+        "const_values": const_values,
         "num_total_vars": len(var_to_id),
     }
 

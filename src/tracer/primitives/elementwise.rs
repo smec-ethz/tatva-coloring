@@ -33,6 +33,9 @@ pub fn eval_div(a: &TensorNode, b: &TensorNode, acc: &mut CouplingAccumulator) -
         }
         if !nb.d1.is_empty() {
             acc.record_self_interactions(&nb.d1);
+            if !na.d1.is_empty() {
+                acc.record_self_interactions(&na.d1);
+            }
         }
         DependencyNode {
             d1: union_u32(&na.d1, &nb.d1),

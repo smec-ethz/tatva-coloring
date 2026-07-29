@@ -22,6 +22,12 @@ pub struct JaxprEqn {
     pub params: serde_json::Value,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConstValue {
+    pub shape: Vec<usize>,
+    pub data: Vec<f64>,
+}
+
 /// The entire graph
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Jaxpr {
@@ -31,6 +37,9 @@ pub struct Jaxpr {
     pub eqns: Vec<JaxprEqn>,
     /// Array shapes for each variable ID
     pub var_shapes: VarShapes,
+    /// Constant variable values mapped by VarId
+    #[serde(default)]
+    pub const_values: HashMap<VarId, ConstValue>,
     /// Total number of unique variables in the graph
     pub num_total_vars: usize,
 }

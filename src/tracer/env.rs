@@ -7,6 +7,7 @@ use crate::tracer::tensor::TensorNode;
 pub struct Environment {
     pub nodes: Vec<Option<TensorNode>>,
     pub values: Vec<Option<ArrayD<f64>>>,
+    pub nonlinear: Vec<bool>,
     pub ref_counts: Vec<usize>,
 }
 
@@ -19,6 +20,7 @@ impl Environment {
         Self {
             nodes: vec![None; jaxpr.num_total_vars],
             values: vec![None; jaxpr.num_total_vars],
+            nonlinear: vec![false; jaxpr.num_total_vars],
             ref_counts,
         }
     }
@@ -58,10 +60,9 @@ impl Environment {
             };
             let elements = vec![DependencyNode::empty(); len];
             self.insert(*param_var_id, TensorNode::new(elements, shape.clone()));
-            self.insert_val(*param_var_id, ArrayD::zeros(IxDyn(shape)));
         }
 
-        // 3. Initialize literal constant variables (constvars) with empty dependencies
+        // 3. Initialize constant variables (constvars) with empty dependencies and concrete values if exported
         for const_var_id in &jaxpr.constvars {
             let shape = &jaxpr.var_shapes[const_var_id];
             let len: usize = if shape.is_empty() {
@@ -71,7 +72,12 @@ impl Environment {
             };
             let elements = vec![DependencyNode::empty(); len];
             self.insert(*const_var_id, TensorNode::new(elements, shape.clone()));
-            self.insert_val(*const_var_id, ArrayD::zeros(IxDyn(shape)));
+
+            if let Some(cv) = jaxpr.const_values.get(const_var_id) {
+                if let Ok(arr) = ArrayD::from_shape_vec(IxDyn(&cv.shape), cv.data.clone()) {
+                    self.insert_val(*const_var_id, arr);
+                }
+            }
         }
     }
 
@@ -113,6 +119,23 @@ impl Environment {
 
     pub fn get_val(&self, var_id: VarId) -> Option<&ArrayD<f64>> {
         self.values.get(var_id).and_then(|v| v.as_ref())
+    }
+
+    pub fn is_nonlinear(&self, var_id: VarId) -> bool {
+        self.nonlinear.get(var_id).copied().unwrap_or(false)
+    }
+
+    pub fn mark_nonlinear(&mut self, var_id: VarId) {
+        if var_id < self.nonlinear.len() {
+            self.nonlinear[var_id] = true;
+        }
+    }
+
+    pub fn is_atom_nonlinear(&self, atom: &Atom) -> bool {
+        match atom {
+            Atom::Var(var_id) => self.is_nonlinear(*var_id),
+            Atom::Literal(_) => false,
+        }
     }
 
     pub fn resolve_atom_val(&self, atom: &Atom) -> Option<ArrayD<f64>> {

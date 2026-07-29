@@ -174,6 +174,8 @@ pub fn parse_dimension_numbers(
 pub fn eval_dot_general(
     lhs: &TensorNode,
     rhs: &TensorNode,
+    lhs_is_nonlinear: bool,
+    rhs_is_nonlinear: bool,
     params: &Value,
     acc: &mut CouplingAccumulator,
 ) -> TensorNode {
@@ -248,6 +250,12 @@ pub fn eval_dot_general(
         for b in 0..b_size {
             if !a_active[b].is_empty() && !b_active[b].is_empty() {
                 acc.record_cross_interactions(&a_active[b], &b_active[b]);
+                if lhs_is_nonlinear {
+                    acc.record_self_interactions(&a_active[b]);
+                }
+                if rhs_is_nonlinear {
+                    acc.record_self_interactions(&b_active[b]);
+                }
             }
         }
 
@@ -316,6 +324,12 @@ pub fn eval_dot_general(
             // Record cross-interactions: LHS_k * RHS_k if both contain active DOFs
             if !node_lhs.d1.is_empty() && !node_rhs.d1.is_empty() {
                 acc.record_cross_interactions(&node_lhs.d1, &node_rhs.d1);
+                if lhs_is_nonlinear {
+                    acc.record_self_interactions(&node_lhs.d1);
+                }
+                if rhs_is_nonlinear {
+                    acc.record_self_interactions(&node_rhs.d1);
+                }
             }
 
             let product_d1 = union_u32(&node_lhs.d1, &node_rhs.d1);

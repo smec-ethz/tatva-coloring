@@ -5,20 +5,20 @@ pub mod elementwise;
 pub mod layout;
 pub mod subgraph;
 
-/// Helper to parse JSON arrays of integers (e.g., shape, axes, strides).
+/// Helper to parse JSON arrays of non-negative integers (e.g., shape, strides).
 pub fn parse_usize_array(val: &Value) -> Vec<usize> {
     if let Some(arr) = val.as_array() {
         arr.iter()
             .filter_map(|v| {
                 v.as_u64()
                     .map(|u| u as usize)
-                    .or_else(|| v.as_i64().map(|i| i as usize))
+                    .or_else(|| v.as_i64().filter(|&i| i >= 0).map(|i| i as usize))
             })
             .collect()
     } else if let Some(u) = val.as_u64() {
         vec![u as usize]
     } else if let Some(i) = val.as_i64() {
-        vec![i as usize]
+        if i >= 0 { vec![i as usize] } else { Vec::new() }
     } else {
         Vec::new()
     }

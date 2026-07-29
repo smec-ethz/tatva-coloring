@@ -65,6 +65,53 @@ pub fn execute_jaxpr(
 
 use crate::tracer::concrete::try_concrete_eval;
 
+fn prim_introduces_nonlinearity(
+    primitive: &str,
+    in_tensors: &[TensorNode],
+    params: &serde_json::Value,
+) -> bool {
+    let active_count = in_tensors
+        .iter()
+        .filter(|t| t.elements.iter().any(|n| !n.d1.is_empty()))
+        .count();
+    let first_active = in_tensors
+        .first()
+        .map_or(false, |t| t.elements.iter().any(|n| !n.d1.is_empty()));
+    let second_active = in_tensors
+        .get(1)
+        .map_or(false, |t| t.elements.iter().any(|n| !n.d1.is_empty()));
+
+    match primitive {
+        "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "exp" | "exp2" | "expm1" | "log"
+        | "log1p" | "log2" | "sqrt" | "rsqrt" | "cbrt" | "tanh" | "sinh" | "cosh" | "atanh"
+        | "asinh" | "acosh" | "erf" | "erfc" | "erfinv" | "lgamma" | "digamma" | "logistic" => {
+            first_active
+        }
+        "integer_pow" => {
+            let y = params.get("y").and_then(|v| v.as_i64()).unwrap_or(1);
+            (y >= 2 || y <= -1) && first_active
+        }
+        "mul" | "scatter-mul" | "dot_general" => active_count >= 2,
+        "div" => second_active,
+        "pow" | "rem" | "atan2" | "igamma" | "igammac" | "nextafter" | "complex" => {
+            active_count > 0
+        }
+        "lu"
+        | "custom_linear_solve"
+        | "triangular_solve"
+        | "lu_solve"
+        | "cholesky"
+        | "eig"
+        | "eigh"
+        | "custom_vjp_call"
+        | "custom_jvp_call"
+        | "pure_callback"
+        | "io_callback"
+        | "ffi_call" => active_count > 0,
+        _ => false,
+    }
+}
+
 /// Evaluates a single JAXPR equation by dispatching to specialized primitive modules.
 fn eval_equation(
     eqn: &JaxprEqn,
@@ -89,6 +136,18 @@ fn eval_equation(
         .collect();
 
     let concrete_out = try_concrete_eval(eqn.primitive.as_str(), &in_vals, &eqn.params);
+
+    // Track non-linearity
+    let any_in_nonlinear = eqn.invars.iter().any(|atom| env.is_atom_nonlinear(atom));
+    let prim_nonlinear =
+        prim_introduces_nonlinearity(eqn.primitive.as_str(), &in_tensors, &eqn.params);
+    let out_is_nonlinear = any_in_nonlinear || prim_nonlinear;
+
+    if out_is_nonlinear {
+        for &ov in &eqn.outvars {
+            env.mark_nonlinear(ov);
+        }
+    }
 
     // 2. Dispatch primitive logic
     let out_tensors: OutTensors = match eqn.primitive.as_str() {
@@ -221,12 +280,18 @@ fn eval_equation(
         "reduce_sum" | "reduce_max" | "reduce_min" | "reduce_prod" | "reduce_xor" => {
             smallvec![eval_reduce_sum(&in_tensors[0], &eqn.params)]
         }
-        "dot_general" => smallvec![eval_dot_general(
-            &in_tensors[0],
-            &in_tensors[1],
-            &eqn.params,
-            acc,
-        )],
+        "dot_general" => {
+            let lhs_nl = env.is_atom_nonlinear(&eqn.invars[0]);
+            let rhs_nl = env.is_atom_nonlinear(&eqn.invars[1]);
+            smallvec![eval_dot_general(
+                &in_tensors[0],
+                &in_tensors[1],
+                lhs_nl,
+                rhs_nl,
+                &eqn.params,
+                acc,
+            )]
+        }
 
         // --- HIGHER-ORDER SUB-GRAPHS ---
         "scan" => {
