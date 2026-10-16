@@ -36,7 +36,7 @@ def distance2_colors(row_ptr: NDArray, col_idx: NDArray, n_dofs: int) -> NDArray
         n_dofs: Number of rows/cols (degrees of freedom).
 
     Returns:
-        colors: ``np.ndarray`` of shape ``(n_dofs,)`` with color ids (int32).
+        colors: ``np.ndarray`` of shape ``(n_dofs,)`` with zero-based color ids (int32).
     """
     if _distance2_colors_ext is None:
         raise ImportError(
@@ -59,7 +59,7 @@ def distance2_color_and_seeds(
         n_dofs: Number of rows/cols (degrees of freedom).
 
     Returns:
-        colors: ``np.ndarray`` of shape ``(n_dofs,)`` with color ids (int32).
+        colors: ``np.ndarray`` of shape ``(n_dofs,)`` with zero-based color ids (int32).
         seeds: ``List[np.ndarray]`` of one-hot vectors (bool), one per color.
     """
     if _distance2_color_and_seeds_ext is None:

@@ -1,3 +1,6 @@
+mod symmetric;
+mod symmetric_bindings;
+
 use ahash::{AHashMap, AHashSet};
 use numpy::{PyArray1, PyReadonlyArray1};
 use pyo3::prelude::*;
@@ -138,6 +141,10 @@ fn seeds_from_colors(py: Python<'_>, colors: &[usize]) -> PyResult<Vec<Py<PyArra
 /// Python module definition.
 #[pymodule]
 fn _tatva_coloring(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(
+        symmetric_bindings::_prepare_symmetric_coloring,
+        m
+    )?)?;
     m.add_function(wrap_pyfunction!(distance2_color_and_seeds, m)?)?;
     m.add_function(wrap_pyfunction!(distance2_colors, m)?)?;
     Ok(())

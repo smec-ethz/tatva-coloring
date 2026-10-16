@@ -9,5 +9,9 @@ crate-type = ["cdylib"]
 
 [dependencies]
 ahash = "0.8.12"
-numpy = "0.27.1"
-pyo3 = { version = "0.27.2", features = ["extension-module"] }
+numpy = "0.29.0"
+ndarray = "0.16"
+pyo3 = { version = "0.29.0", features = ["extension-module"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.151"
+smallvec = { version = "1.15.2", features = ["serde"] }
